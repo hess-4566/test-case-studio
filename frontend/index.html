@@ -1,0 +1,1395 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>测试用例管理平台</title>
+<script src="/static/js/react.production.min.js"></script>
+<script src="/static/js/react-dom.production.min.js"></script>
+<script src="/static/js/babel.min.js"></script>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel" data-type="module">
+const { useState, useEffect, useCallback } = React;
+const API = "/api";
+
+const TEST_TYPE_CN = {
+  functional: "功能测试", performance: "性能测试", security: "安全测试",
+  integration: "集成测试", e2e: "端到端测试", usability: "可用性测试",
+  accessibility: "可访问性测试", exploratory: "探索性测试",
+};
+
+const PROJECT_STATUS_CN = { active: "进行中", completed: "已完成", archived: "已归档" };
+
+const api = {
+  get: (url) => fetch(API + url).then(r => r.json()),
+  post: (url, data) => fetch(API + url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) }).then(r => r.json()),
+  put: (url, data) => fetch(API + url, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) }).then(r => r.json()),
+  del: (url) => fetch(API + url, { method: "DELETE" }).then(r => r.json()),
+  postBatch: (url, data) => fetch(API + url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) }),
+};
+
+// ======================== App Root ========================
+function App() {
+  const [menu, setMenu] = useState("cases"); // cases | ai | projects | knowledge
+
+  return (
+    <div className="app-container">
+      <Sidebar menu={menu} onMenuChange={setMenu} />
+      <div className="main-wrapper">
+        <Topbar menu={menu} />
+        {menu === "cases" && <CaseManagement />}
+        {menu === "ai" && <AIGenerate onSwitchToCases={() => setMenu("cases")} />}
+        {menu === "projects" && <ProjectManagement />}
+        {menu === "knowledge" && <KnowledgeManagement />}
+      </div>
+    </div>
+  );
+}
+
+// ======================== Sidebar ========================
+function Sidebar({ menu, onMenuChange }) {
+  return (
+    <div className="sidebar">
+      <div className="sidebar-header">
+        <div className="sidebar-logo">TC</div>
+        <div className="sidebar-title">测试用例平台</div>
+      </div>
+      <div className="sidebar-nav">
+        <div className="sidebar-section-title">主菜单</div>
+        <div className={"sidebar-item" + (menu === "projects" ? " active" : "")} onClick={() => onMenuChange("projects")}>
+          <span className="icon">📁</span> 项目管理
+        </div>
+        <div className={"sidebar-item" + (menu === "cases" ? " active" : "")} onClick={() => onMenuChange("cases")}>
+          <span className="icon">📋</span> 用例管理
+        </div>
+        <div className={"sidebar-item" + (menu === "ai" ? " active" : "")} onClick={() => onMenuChange("ai")}>
+          <span className="icon">🤖</span> AI 生成
+        </div>
+        <div className="sidebar-section-title" style={{ marginTop: 8 }}>知识库</div>
+        <div className={"sidebar-item" + (menu === "knowledge" ? " active" : "")} onClick={() => onMenuChange("knowledge")}>
+          <span className="icon">📚</span> 知识库管理
+        </div>
+      </div>
+      <div className="sidebar-footer">v2.2 · 项目制</div>
+    </div>
+  );
+}
+
+// ======================== Topbar ========================
+function Topbar({ menu }) {
+  const titles = { projects: "项目管理", cases: "用例管理", ai: "AI 生成用例", knowledge: "知识库管理" };
+  return (
+    <div className="topbar">
+      <div className="topbar-breadcrumb">
+        <span>测试用例平台</span><span className="sep">/</span><span className="current">{titles[menu]}</span>
+      </div>
+    </div>
+  );
+}
+
+// ======================== 项目管理 ========================
+function ProjectManagement() {
+  const [projects, setProjects] = useState([]);
+  const [showForm, setShowForm] = useState(false);
+  const [editId, setEditId] = useState(null);
+  const [form, setForm] = useState({
+    name: "", description: "", tick: "", test_start_date: "",
+    release_date: "", version: "", owner: "", status: "active",
+  });
+
+  const loadProjects = useCallback(() => {
+    api.get("/projects").then(setProjects);
+  }, []);
+
+  useEffect(() => { loadProjects(); }, [loadProjects]);
+
+  const openCreate = () => {
+    setEditId(null);
+    setForm({ name: "", description: "", tick: "", test_start_date: "", release_date: "", version: "", owner: "", status: "active" });
+    setShowForm(true);
+  };
+
+  const openEdit = (p) => {
+    setEditId(p.id);
+    setForm({
+      name: p.name, description: p.description || "",
+      tick: p.tick || "", test_start_date: p.test_start_date || "",
+      release_date: p.release_date || "", version: p.version || "",
+      owner: p.owner || "", status: p.status || "active",
+    });
+    setShowForm(true);
+  };
+
+  const saveProject = async () => {
+    if (!form.name.trim()) return;
+    try {
+      if (editId) {
+        await api.put(`/projects/${editId}`, form);
+      } else {
+        await api.post("/projects", form);
+      }
+      setShowForm(false);
+      loadProjects();
+    } catch (e) {
+      alert("保存失败：" + (e.detail || e.message || "项目名可能已存在"));
+    }
+  };
+
+  const deleteProject = async (id, name) => {
+    if (!confirm(`确定删除项目「${name}」？项目下的所有测试点和用例也将被删除，此操作不可恢复！`)) return;
+    await api.del(`/projects/${id}`);
+    loadProjects();
+  };
+
+  return (
+    <>
+      <div className="tabs-level1">
+        <button className="active">项目列表</button>
+      </div>
+      <div className="main">
+        <div className="toolbar">
+          <span className="spacer"></span>
+          <button className="btn btn-primary btn-sm" onClick={openCreate}>+ 新建项目</button>
+        </div>
+
+        <div className="panel">
+          <div className="panel-body no-padding">
+            <div className="table-wrapper">
+              <table>
+                <thead>
+                  <tr>
+                    <th style={{ width: 40 }}>ID</th>
+                    <th style={{ width: "15%" }}>项目名称</th>
+                    <th style={{ width: "10%" }}>版本</th>
+                    <th style={{ width: "10%" }}>所属 Tick</th>
+                    <th style={{ width: "8%" }}>负责人</th>
+                    <th style={{ width: "8%" }}>提测时间</th>
+                    <th style={{ width: "8%" }}>上线时间</th>
+                    <th style={{ width: "6%" }}>状态</th>
+                    <th style={{ width: "6%" }}>测试点</th>
+                    <th style={{ width: "5%" }}>用例</th>
+                    <th style={{ width: "12%" }}>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {projects.length === 0 ? (
+                    <tr><td colSpan="11"><div className="empty">暂无项目，点击"新建项目"创建</div></td></tr>
+                  ) : projects.map(p => (
+                    <tr key={p.id}>
+                      <td>{p.id}</td>
+                      <td><strong>{p.name}</strong></td>
+                      <td>{p.version || "-"}</td>
+                      <td>{p.tick || "-"}</td>
+                      <td>{p.owner || "-"}</td>
+                      <td>{p.test_start_date || "-"}</td>
+                      <td>{p.release_date || "-"}</td>
+                      <td><span className={"badge " + (p.status === "active" ? "badge-p0" : p.status === "completed" ? "badge-p2" : "badge-p3")}>{PROJECT_STATUS_CN[p.status] || p.status}</span></td>
+                      <td>{p.test_point_count}</td>
+                      <td>{p.test_case_count}</td>
+                      <td>
+                        <div className="actions">
+                          <button className="btn-link" onClick={() => openEdit(p)}>编辑</button>
+                          <span className="sep">|</span>
+                          <button className="btn-link danger" onClick={() => deleteProject(p.id, p.name)}>删除</button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="table-footer">共 {projects.length} 个项目</div>
+          </div>
+        </div>
+
+        {/* 项目表单弹窗 */}
+        {showForm && (
+          <div className="modal-overlay" onClick={() => setShowForm(false)}>
+            <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 620 }}>
+              <div className="modal-header">
+                <h2>{editId ? "编辑项目" : "新建项目"}</h2>
+                <button className="modal-close" onClick={() => setShowForm(false)}>×</button>
+              </div>
+              <div className="modal-body">
+                <div className="form-row two-col">
+                  <div className="form-group">
+                    <label>项目名称 <span className="required">*</span></label>
+                    <input value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} placeholder="如：门店公告系统" />
+                  </div>
+                  <div className="form-group">
+                    <label>版本号</label>
+                    <input value={form.version} onChange={e => setForm({ ...form, version: e.target.value })} placeholder="如：v1.0.0" />
+                  </div>
+                </div>
+                <div className="form-row two-col">
+                  <div className="form-group">
+                    <label>所属 Tick</label>
+                    <input value={form.tick} onChange={e => setForm({ ...form, tick: e.target.value })} placeholder="如：2025Q1 / Sprint 25" />
+                  </div>
+                  <div className="form-group">
+                    <label>负责人</label>
+                    <input value={form.owner} onChange={e => setForm({ ...form, owner: e.target.value })} placeholder="负责人姓名" />
+                  </div>
+                </div>
+                <div className="form-row three-col">
+                  <div className="form-group">
+                    <label>提测时间</label>
+                    <input type="date" value={form.test_start_date} onChange={e => setForm({ ...form, test_start_date: e.target.value })} />
+                  </div>
+                  <div className="form-group">
+                    <label>上线时间</label>
+                    <input type="date" value={form.release_date} onChange={e => setForm({ ...form, release_date: e.target.value })} />
+                  </div>
+                  <div className="form-group">
+                    <label>状态</label>
+                    <select value={form.status} onChange={e => setForm({ ...form, status: e.target.value })}>
+                      <option value="active">进行中</option>
+                      <option value="completed">已完成</option>
+                      <option value="archived">已归档</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="form-group">
+                  <label>项目描述</label>
+                  <textarea value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} placeholder="简要描述项目内容与范围" rows={3}></textarea>
+                </div>
+              </div>
+              <div className="modal-footer">
+                <button className="btn btn-outline" onClick={() => setShowForm(false)}>取消</button>
+                <button className="btn btn-primary" onClick={saveProject}>{editId ? "保存修改" : "创建项目"}</button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </>
+  );
+}
+
+// ======================== 知识库管理 ========================
+function KnowledgeManagement() {
+  const [entries, setEntries] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [showUpload, setShowUpload] = useState(false);
+  const [showDetail, setShowDetail] = useState(null);
+  const [projects, setProjects] = useState([]);
+  const [uploadForm, setUploadForm] = useState({ project_id: "", files: [] });
+
+  useEffect(() => {
+    api.get("/knowledge-base").then(setEntries);
+    api.get("/projects").then(setProjects);
+  }, []);
+
+  const refresh = () => api.get("/knowledge-base").then(setEntries);
+
+  const handleUpload = async () => {
+    if (uploadForm.files.length === 0) return alert("请选择文件");
+    const fd = new FormData();
+    uploadForm.files.forEach(f => fd.append("files", f));
+    if (uploadForm.project_id) fd.append("project_id", uploadForm.project_id);
+    setLoading(true);
+    try {
+      const resp = await fetch("/api/knowledge-base/upload", { method: "POST", body: fd });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.detail || "上传失败");
+      const msg = data.errors && data.errors.length > 0
+        ? `成功上传 ${data.uploaded} 个文件，${data.errors.length} 个文件失败：\n${data.errors.join("\n")}`
+        : `成功上传 ${data.uploaded} 个文件`;
+      alert(msg);
+      setShowUpload(false);
+      setUploadForm({ project_id: "", files: [] });
+      refresh();
+    } catch (e) {
+      alert("上传失败：" + e.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleFileSelect = (e) => {
+    const selectedFiles = Array.from(e.target.files);
+    setUploadForm(prev => ({ ...prev, files: [...prev.files, ...selectedFiles] }));
+  };
+
+  const removeFile = (index) => {
+    setUploadForm(prev => ({ ...prev, files: prev.files.filter((_, i) => i !== index) }));
+  };
+
+  const deleteEntry = async (id, title) => {
+    if (!confirm(`确定删除知识库条目「${title}」？`)) return;
+    await api.del(`/knowledge-base/${id}`);
+    refresh();
+    if (showDetail && showDetail.id === id) setShowDetail(null);
+  };
+
+  const sourceTypeCN = { upload: "上传", ai_summary: "AI 总结", manual: "手动" };
+
+  return (
+    <>
+      <div className="tabs-level1">
+        <button className="active">知识库列表</button>
+      </div>
+      <div className="main">
+        <div className="toolbar">
+          <span className="spacer"></span>
+          <button className="btn btn-primary btn-sm" onClick={() => setShowUpload(true)}>+ 上传文档</button>
+        </div>
+
+        {/* 卡片列表 */}
+        {entries.length === 0 ? (
+          <div className="panel">
+            <div className="panel-body">
+              <div className="empty">暂无知识库条目，点击"上传文档"导入 Word/PDF 文件</div>
+            </div>
+          </div>
+        ) : (
+          <div className="kb-grid">
+            {entries.map(e => (
+              <div key={e.id} className="kb-card" onClick={() => setShowDetail(e)}>
+                <div className="kb-card-header">
+                  <div className="kb-card-icon">{e.source_type === "ai_summary" ? "🤖" : "📄"}</div>
+                  <div className="kb-card-info">
+                    <h4>{e.title}</h4>
+                    <div className="kb-card-type">
+                      {sourceTypeCN[e.source_type] || e.source_type}
+                      {e.source_filename ? ` · ${e.source_filename}` : ""}
+                    </div>
+                  </div>
+                </div>
+                <div className="kb-card-desc">
+                  {e.summary ? e.summary.substring(0, 120) + (e.summary.length > 120 ? "..." : "") : (e.raw_content ? e.raw_content.substring(0, 120) + "..." : "暂无内容")}
+                </div>
+                <div className="kb-card-footer">
+                  <span className="kb-card-meta">
+                    {e.case_count > 0 && <span className="kb-card-count">📝 {e.case_count} 用例</span>}
+                    {e.point_count > 0 && <span className="kb-card-count">🌲 {e.point_count} 测试点</span>}
+                    {e.version && <span>v{e.version}</span>}
+                  </span>
+                  <span>{e.project_name || "未关联项目"}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="table-footer" style={{ marginTop: 8 }}>共 {entries.length} 条知识</div>
+      </div>
+
+      {/* 上传弹窗 */}
+      {showUpload && (
+        <div className="modal-overlay" onClick={() => setShowUpload(false)}>
+          <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 520 }}>
+            <div className="modal-header">
+              <h2>上传文档到知识库</h2>
+              <button className="modal-close" onClick={() => setShowUpload(false)}>×</button>
+            </div>
+            <div className="modal-body">
+              <div className="form-group">
+                <label>关联项目</label>
+                <select value={uploadForm.project_id} onChange={e => setUploadForm({ ...uploadForm, project_id: e.target.value })}>
+                  <option value="">-- 不关联 --</option>
+                  {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                </select>
+              </div>
+              <div className="form-group">
+                <label>选择文件 <span className="required">*</span>（支持多选）</label>
+                <input type="file" accept=".docx,.doc,.pdf,.txt" multiple onChange={handleFileSelect} />
+                <div className="form-hint">支持 Word (.docx)、PDF、TXT 格式，可同时选择多个文件</div>
+              </div>
+              {uploadForm.files.length > 0 && (
+                <div style={{ background: "var(--gray-50)", borderRadius: 4, padding: "8px 12px", maxHeight: 160, overflowY: "auto" }}>
+                  <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6, color: "var(--primary)" }}>
+                    已选择 {uploadForm.files.length} 个文件（总大小 {(uploadForm.files.reduce((s, f) => s + f.size, 0) / 1024).toFixed(1)} KB）
+                  </div>
+                  {uploadForm.files.map((f, i) => (
+                    <div key={i} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "3px 0", fontSize: 12, borderBottom: "1px solid var(--gray-200)" }}>
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1 }}>📄 {f.name} <span style={{ color: "var(--gray-400)" }}>({(f.size / 1024).toFixed(1)} KB)</span></span>
+                      <button className="btn-link danger" style={{ fontSize: 11, flexShrink: 0, marginLeft: 8 }} onClick={() => removeFile(i)}>移除</button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div className="modal-footer">
+              <button className="btn btn-outline" onClick={() => setShowUpload(false)}>取消</button>
+              <button className="btn btn-primary" onClick={handleUpload} disabled={loading}>
+                {loading ? "上传中..." : `上传 ${uploadForm.files.length} 个文件`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 详情弹窗 */}
+      {showDetail && (
+        <div className="modal-overlay" onClick={() => setShowDetail(null)}>
+          <div className="modal" onClick={e => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2>知识库详情</h2>
+              <button className="modal-close" onClick={() => setShowDetail(null)}>×</button>
+            </div>
+            <div className="modal-body">
+              <div className="kb-detail-header">
+                <div className="kb-detail-icon">{showDetail.source_type === "ai_summary" ? "🤖" : "📄"}</div>
+                <div className="kb-detail-info">
+                  <h2>{showDetail.title}</h2>
+                  <div className="kb-detail-meta">
+                    <span>类型：{sourceTypeCN[showDetail.source_type] || showDetail.source_type}</span>
+                    {showDetail.source_filename && <span>文件：{showDetail.source_filename}</span>}
+                    {showDetail.version && <span>版本：{showDetail.version}</span>}
+                    <span>时间：{showDetail.created_at ? new Date(showDetail.created_at).toLocaleString() : "-"}</span>
+                    {showDetail.project_name && <span>项目：{showDetail.project_name}</span>}
+                  </div>
+                </div>
+              </div>
+              {showDetail.summary && (
+                <div className="kb-detail-content">
+                  <h3>📝 AI 总结</h3>
+                  <div style={{ whiteSpace: "pre-wrap" }}>{showDetail.summary}</div>
+                </div>
+              )}
+              {showDetail.extracted_modules && (() => {
+                try {
+                  const mods = JSON.parse(showDetail.extracted_modules);
+                  if (mods.length > 0) return (
+                    <div className="kb-detail-content">
+                      <h3>🔍 识别到的功能模块</h3>
+                      <ul>{mods.map((m, i) => <li key={i}>{m}</li>)}</ul>
+                    </div>
+                  );
+                } catch (e) { }
+                return null;
+              })()}
+              <div className="kb-detail-content">
+                <h3>📄 原始内容</h3>
+                <div style={{ whiteSpace: "pre-wrap", maxHeight: 300, overflowY: "auto", background: "var(--gray-50)", padding: 12, borderRadius: 4, fontSize: 12 }}>
+                  {showDetail.raw_content ? showDetail.raw_content.substring(0, 3000) + (showDetail.raw_content.length > 3000 ? "\n\n... 内容过长，已截断" : "") : "无"}
+                </div>
+              </div>
+            </div>
+            <div className="modal-footer">
+              <button className="btn btn-danger btn-sm" onClick={() => deleteEntry(showDetail.id, showDetail.title)}>删除</button>
+              <span className="spacer"></span>
+              <button className="btn btn-outline" onClick={() => setShowDetail(null)}>关闭</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+// ======================== 用例管理 ========================
+function CaseManagement() {
+  const [tab, setTab] = useState("points"); // points | cases
+  return (
+    <>
+      <div className="tabs-level1">
+        <button className={tab === "points" ? "active" : ""} onClick={() => setTab("points")}>测试点列表</button>
+        <button className={tab === "cases" ? "active" : ""} onClick={() => setTab("cases")}>用例列表</button>
+      </div>
+      <div className="main">
+        {tab === "points" ? <TestPointList /> : <TestCaseList />}
+      </div>
+    </>
+  );
+}
+
+// ======================== 测试点列表（树形） ========================
+function TestPointList() {
+  const [projects, setProjects] = useState([]);
+  const [selectedProject, setSelectedProject] = useState("");
+  const [treeData, setTreeData] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [expanded, setExpanded] = useState({});
+  const [showModal, setShowModal] = useState(false);
+  const [editPoint, setEditPoint] = useState(null);
+  const [parentId, setParentId] = useState(null);
+  const [form, setForm] = useState({ name: "", description: "", priority: "P2" });
+
+  useEffect(() => { api.get("/projects").then(setProjects); }, []);
+
+  const loadTree = useCallback((pid) => {
+    if (!pid) { setTreeData([]); return; }
+    setLoading(true);
+    api.get(`/test-points?project_id=${pid}&tree=true`).then(data => {
+      setTreeData(data);
+      setLoading(false);
+      const exp = {};
+      const walk = (nodes) => { nodes.forEach(n => { exp[n.id] = true; if (n.children) walk(n.children); }); };
+      walk(data);
+      setExpanded(exp);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (selectedProject) loadTree(selectedProject);
+  }, [selectedProject]);
+
+  const toggleExpand = (id) => setExpanded(prev => ({ ...prev, [id]: !prev[id] }));
+
+  const openCreate = (pid = null) => {
+    setEditPoint(null);
+    setParentId(pid);
+    setForm({ name: "", description: "", priority: "P2" });
+    setShowModal(true);
+  };
+
+  const openEdit = (p) => {
+    setEditPoint(p);
+    setParentId(null);
+    setForm({ name: p.name, description: p.description || "", priority: p.priority });
+    setShowModal(true);
+  };
+
+  const savePoint = async () => {
+    if (!form.name.trim()) return;
+    if (editPoint) {
+      await api.put(`/test-points/${editPoint.id}`, form);
+    } else {
+      await api.post("/test-points", { ...form, project_id: parseInt(selectedProject), parent_id: parentId });
+    }
+    setShowModal(false);
+    loadTree(selectedProject);
+  };
+
+  const deletePoint = async (id) => {
+    if (!confirm("确定删除该测试点？子测试点和关联用例也将被删除。")) return;
+    await api.del(`/test-points/${id}`);
+    loadTree(selectedProject);
+  };
+
+  const renderTree = (nodes, level = 0) => {
+    return nodes.map(node => (
+      <React.Fragment key={node.id}>
+        <tr>
+          <td style={{ paddingLeft: 20 + level * 20 + "px" }}>
+            {node.children && node.children.length > 0 ? (
+              <span className="tree-toggle" onClick={() => toggleExpand(node.id)} style={{ cursor: "pointer", marginRight: 4 }}>
+                {expanded[node.id] ? "▼" : "▶"}
+              </span>
+            ) : <span style={{ marginRight: 12 }}></span>}
+            <strong>{node.name}</strong>
+          </td>
+          <td>{node.description}</td>
+          <td><span className={"badge badge-" + node.priority.toLowerCase()}>{node.priority}</span></td>
+          <td>{node.test_case_count}</td>
+          <td>
+            <div className="actions">
+              <button className="btn-link" onClick={() => openEdit(node)}>编辑</button>
+              <span className="sep">|</span>
+              <button className="btn-link" onClick={() => openCreate(node.id)}>添加子节点</button>
+              <span className="sep">|</span>
+              <button className="btn-link danger" onClick={() => deletePoint(node.id)}>删除</button>
+            </div>
+          </td>
+        </tr>
+        {node.children && node.children.length > 0 && expanded[node.id] && renderTree(node.children, level + 1)}
+      </React.Fragment>
+    ));
+  };
+
+  const countNodes = (nodes) => {
+    let c = 0;
+    const walk = (n) => { n.forEach(x => { c++; if (x.children) walk(x.children); }); };
+    walk(nodes);
+    return c;
+  };
+
+  return (
+    <>
+      <div className="toolbar">
+        <select value={selectedProject} onChange={e => setSelectedProject(e.target.value)}>
+          <option value="">-- 选择项目 --</option>
+          {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+        </select>
+        <button className="btn btn-primary btn-sm" onClick={() => openCreate(null)} disabled={!selectedProject}>+ 添加测试点</button>
+        <span className="spacer"></span>
+        {treeData.length > 0 && <span style={{ fontSize: 12, color: "var(--gray-500)" }}>共 {countNodes(treeData)} 个测试点</span>}
+      </div>
+
+      <div className="panel">
+        <div className="panel-body no-padding">
+          <div className="table-wrapper">
+            <table>
+              <thead>
+                <tr>
+                  <th style={{ width: "35%" }}>测试点名称</th>
+                  <th style={{ width: "30%" }}>描述</th>
+                  <th style={{ width: "8%" }}>优先级</th>
+                  <th style={{ width: "7%" }}>用例数</th>
+                  <th style={{ width: "20%" }}>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {loading ? (
+                  <tr><td colSpan="5"><div className="loading"><div className="spinner"></div></div></td></tr>
+                ) : !selectedProject ? (
+                  <tr><td colSpan="5"><div className="empty">请先选择一个项目</div></td></tr>
+                ) : treeData.length === 0 ? (
+                  <tr><td colSpan="5"><div className="empty">暂无测试点，点击"添加测试点"创建</div></td></tr>
+                ) : renderTree(treeData)}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {showModal && (
+        <div className="modal-overlay" onClick={() => setShowModal(false)}>
+          <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 500 }}>
+            <div className="modal-header">
+              <h2>{editPoint ? "编辑测试点" : parentId ? "添加子测试点" : "添加测试点"}</h2>
+              <button className="modal-close" onClick={() => setShowModal(false)}>×</button>
+            </div>
+            <div className="modal-body">
+              <div className="form-group">
+                <label>名称 <span className="required">*</span></label>
+                <input value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} placeholder="测试点名称" />
+              </div>
+              <div className="form-group">
+                <label>优先级</label>
+                <select value={form.priority} onChange={e => setForm({ ...form, priority: e.target.value })}>
+                  <option value="P0">P0</option>
+                  <option value="P1">P1</option>
+                  <option value="P2">P2</option>
+                  <option value="P3">P3</option>
+                </select>
+              </div>
+              <div className="form-group">
+                <label>描述</label>
+                <textarea value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} placeholder="测试点描述" rows={3}></textarea>
+              </div>
+            </div>
+            <div className="modal-footer">
+              <button className="btn btn-outline" onClick={() => setShowModal(false)}>取消</button>
+              <button className="btn btn-primary" onClick={savePoint}>保存</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+// ======================== 用例列表 ========================
+function TestCaseList() {
+  const [projects, setProjects] = useState([]);
+  const [cases, setCases] = useState([]);
+  const [selectedProject, setSelectedProject] = useState("");
+  const [search, setSearch] = useState("");
+  const [filterType, setFilterType] = useState("");
+  const [filterPriority, setFilterPriority] = useState("");
+  const [selected, setSelected] = useState(new Set());
+  const [detailId, setDetailId] = useState(null);
+  const [showForm, setShowForm] = useState(false);
+  const [editId, setEditId] = useState(null);
+  const [pointOptions, setPointOptions] = useState([]);
+  const [form, setForm] = useState({
+    project_id: "", test_point_id: "", title: "", description: "", preconditions: "",
+    test_steps: "[]", test_type: "functional", priority: "P2", severity: "medium",
+    tags: "", expected_result: "", notes: "",
+  });
+
+  useEffect(() => { api.get("/projects").then(setProjects); }, []);
+
+  const loadCases = useCallback(() => {
+    let params = [];
+    if (selectedProject) params.push(`project_id=${selectedProject}`);
+    if (search) params.push(`search=${encodeURIComponent(search)}`);
+    if (filterType) params.push(`test_type=${filterType}`);
+    if (filterPriority) params.push(`priority=${filterPriority}`);
+    api.get("/cases" + (params.length ? "?" + params.join("&") : "")).then(setCases);
+  }, [selectedProject, search, filterType, filterPriority]);
+
+  useEffect(() => { loadCases(); }, [loadCases]);
+
+  useEffect(() => {
+    if (showForm && form.project_id) {
+      api.get(`/test-points?project_id=${form.project_id}`).then(setPointOptions);
+    }
+  }, [showForm, form.project_id]);
+
+  const openCreate = () => {
+    setEditId(null);
+    setForm({ project_id: selectedProject || "", test_point_id: "", title: "", description: "", preconditions: "", test_steps: "[]", test_type: "functional", priority: "P2", severity: "medium", tags: "", expected_result: "", notes: "" });
+    setShowForm(true);
+  };
+
+  const openEdit = (c) => {
+    setEditId(c.id);
+    setForm({ project_id: String(c.project_id), test_point_id: c.test_point_id ? String(c.test_point_id) : "", title: c.title, description: c.description || "", preconditions: c.preconditions || "", test_steps: c.test_steps || "[]", test_type: c.test_type, priority: c.priority, severity: c.severity, tags: c.tags || "", expected_result: c.expected_result || "", notes: c.notes || "" });
+    setShowForm(true);
+  };
+
+  const saveCase = async () => {
+    const payload = { ...form, project_id: parseInt(form.project_id), test_point_id: form.test_point_id ? parseInt(form.test_point_id) : null };
+    if (editId) {
+      await api.put(`/cases/${editId}`, payload);
+    } else {
+      await api.post("/cases", payload);
+    }
+    setShowForm(false);
+    loadCases();
+  };
+
+  const deleteCase = async (id) => {
+    if (!confirm("确定删除该用例？")) return;
+    await api.del(`/cases/${id}`);
+    loadCases();
+  };
+
+  const toggleSelect = (id) => {
+    const ns = new Set(selected);
+    ns.has(id) ? ns.delete(id) : ns.add(id);
+    setSelected(ns);
+  };
+
+  const toggleAll = () => {
+    if (selected.size === cases.length) setSelected(new Set());
+    else setSelected(new Set(cases.map(c => c.id)));
+  };
+
+  const batchDelete = async () => {
+    if (selected.size === 0) return;
+    if (!confirm(`确定删除选中的 ${selected.size} 条用例？`)) return;
+    await api.post("/cases/batch-delete", [...selected]);
+    setSelected(new Set());
+    loadCases();
+  };
+
+  const exportExcel = () => {
+    const ids = selected.size > 0 ? [...selected] : [];
+    api.postBatch("/export/excel", { case_ids: ids, format: "excel" }).then(r => r.blob()).then(blob => {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url; a.download = "test_cases.xlsx"; a.click();
+      URL.revokeObjectURL(url);
+    });
+  };
+
+  const detail = cases.find(c => c.id === detailId);
+
+  return (
+    <>
+      <div className="toolbar">
+        <select value={selectedProject} onChange={e => { setSelectedProject(e.target.value); setSelected(new Set()); }}>
+          <option value="">全部项目</option>
+          {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+        </select>
+        <input placeholder="搜索用例标题..." value={search} onChange={e => setSearch(e.target.value)} />
+        <select value={filterType} onChange={e => setFilterType(e.target.value)}>
+          <option value="">全部类型</option>
+          {Object.entries(TEST_TYPE_CN).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+        </select>
+        <select value={filterPriority} onChange={e => setFilterPriority(e.target.value)}>
+          <option value="">全部优先级</option>
+          <option value="P0">P0</option><option value="P1">P1</option><option value="P2">P2</option><option value="P3">P3</option>
+        </select>
+        <span className="spacer"></span>
+        <button className="btn btn-primary btn-sm" onClick={openCreate}>+ 新增用例</button>
+        <button className="btn btn-outline btn-sm" onClick={exportExcel}>导出 Excel</button>
+        {selected.size > 0 && <button className="btn btn-danger btn-sm" onClick={batchDelete}>删除选中({selected.size})</button>}
+      </div>
+
+      <div className="panel">
+        <div className="panel-body no-padding">
+          <div className="table-wrapper">
+            <table>
+              <thead>
+                <tr>
+                  <th style={{ width: 30 }}><input type="checkbox" checked={selected.size === cases.length && cases.length > 0} onChange={toggleAll} /></th>
+                  <th style={{ width: "18%" }}>用例名称</th>
+                  <th style={{ width: "8%" }}>所属模块</th>
+                  <th style={{ width: "8%" }}>标签</th>
+                  <th style={{ width: "10%" }}>前置条件</th>
+                  <th style={{ width: "16%" }}>步骤描述</th>
+                  <th style={{ width: "14%" }}>预期结果</th>
+                  <th style={{ width: "5%" }}>编辑模式</th>
+                  <th style={{ width: "8%" }}>备注</th>
+                  <th style={{ width: "5%" }}>用例等级</th>
+                </tr>
+              </thead>
+              <tbody>
+                {cases.length === 0 ? (
+                  <tr><td colSpan="10"><div className="empty">暂无用例数据</div></td></tr>
+                ) : cases.map(c => {
+                  // 解析步骤描述
+                  let stepsSummary = "-";
+                  try {
+                    const steps = JSON.parse(c.test_steps || "[]");
+                    if (steps.length > 0) {
+                      stepsSummary = steps.map(s => `${s.step || ""}.${(s.action || "").substring(0, 15)}`).join("; ");
+                    }
+                  } catch (e) { stepsSummary = (c.test_steps || "-").substring(0, 30); }
+
+                  const testTypeCN = TEST_TYPE_CN[c.test_type] || c.test_type || "-";
+                  return (
+                    <tr key={c.id} className={selected.has(c.id) ? "selected" : ""}>
+                      <td><input type="checkbox" checked={selected.has(c.id)} onChange={() => toggleSelect(c.id)} /></td>
+                      <td>
+                        <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                          <a href="#" onClick={e => { e.preventDefault(); setDetailId(c.id); }} title={c.title} style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {c.title}
+                          </a>
+                          <div className="actions" style={{ flexShrink: 0 }}>
+                            <button className="btn-link" onClick={() => openEdit(c)} title="编辑">✏️</button>
+                            <button className="btn-link danger" onClick={() => deleteCase(c.id)} title="删除">🗑️</button>
+                          </div>
+                        </div>
+                      </td>
+                      <td title={c.project_name + (c.test_point_name ? " > " + c.test_point_name : "")}>
+                        {c.test_point_name || c.project_name || "-"}
+                      </td>
+                      <td>{c.tags ? c.tags.split(",").slice(0, 2).map((t, i) => (
+                        <span key={i} className="badge" style={{ background: "var(--gray-100)", marginRight: 2, fontSize: 10 }}>{t.trim()}</span>
+                      )) : "-"}</td>
+                      <td style={{ maxWidth: 120, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={c.preconditions}>
+                        {c.preconditions ? c.preconditions.substring(0, 30) + (c.preconditions.length > 30 ? "..." : "") : "-"}
+                      </td>
+                      <td style={{ maxWidth: 150, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={stepsSummary}>
+                        {stepsSummary}
+                      </td>
+                      <td style={{ maxWidth: 130, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={c.expected_result}>
+                        {c.expected_result ? c.expected_result.substring(0, 30) + (c.expected_result.length > 30 ? "..." : "") : "-"}
+                      </td>
+                      <td><span className={"badge badge-" + c.status} style={{ fontSize: 10 }}>{c.status === "draft" ? "草稿" : c.status === "active" ? "启用" : "废弃"}</span></td>
+                      <td style={{ maxWidth: 80, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={c.notes}>
+                        {c.notes || "-"}
+                      </td>
+                      <td><span className={"badge badge-" + c.priority.toLowerCase()}>{c.priority}</span></td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          <div className="table-footer">共 {cases.length} 条用例</div>
+        </div>
+      </div>
+
+      {/* 用例详情 */}
+      {detail && (
+        <div className="modal-overlay" onClick={() => setDetailId(null)}>
+          <div className="modal" onClick={e => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2>用例详情 - {detail.title}</h2>
+              <button className="modal-close" onClick={() => setDetailId(null)}>×</button>
+            </div>
+            <div className="modal-body">
+              <div className="detail-grid">
+                <div className="detail-item"><div className="detail-label">ID</div><div className="detail-value">{detail.id}</div></div>
+                <div className="detail-item"><div className="detail-label">项目</div><div className="detail-value">{detail.project_name}</div></div>
+                <div className="detail-item"><div className="detail-label">测试点</div><div className="detail-value">{detail.test_point_name || "-"}</div></div>
+                <div className="detail-item"><div className="detail-label">类型</div><div className="detail-value">{TEST_TYPE_CN[detail.test_type] || detail.test_type}</div></div>
+                <div className="detail-item"><div className="detail-label">优先级</div><div className="detail-value"><span className={"badge badge-" + detail.priority.toLowerCase()}>{detail.priority}</span></div></div>
+                <div className="detail-item"><div className="detail-label">严重程度</div><div className="detail-value">{detail.severity}</div></div>
+                <div className="detail-item"><div className="detail-label">状态</div><div className="detail-value"><span className={"badge badge-" + detail.status}>{detail.status}</span></div></div>
+                <div className="detail-item"><div className="detail-label">标签</div><div className="detail-value">{detail.tags || "-"}</div></div>
+                <div className="detail-item"><div className="detail-label">作者</div><div className="detail-value">{detail.author || "-"}</div></div>
+                <div className="detail-item full"><div className="detail-label">描述</div><div className="detail-value">{detail.description || "-"}</div></div>
+                <div className="detail-item full"><div className="detail-label">前置条件</div><div className="detail-value">{detail.preconditions || "-"}</div></div>
+                <div className="detail-item full">
+                  <div className="detail-label">测试步骤</div>
+                  <div className="detail-value">
+                    {(() => {
+                      try {
+                        const steps = JSON.parse(detail.test_steps || "[]");
+                        return steps.length === 0 ? "-" : (
+                          <ul className="steps-list">
+                            {steps.map((s, i) => (
+                              <li key={i}>
+                                <div className="step-num">步骤 {s.step || i + 1}</div>
+                                <div className="step-action">{s.action || s.step}</div>
+                                <div className="step-expect">预期：{s.expected}</div>
+                              </li>
+                            ))}
+                          </ul>
+                        );
+                      } catch (e) { return detail.test_steps || "-"; }
+                    })()}
+                  </div>
+                </div>
+                <div className="detail-item full"><div className="detail-label">预期结果</div><div className="detail-value">{detail.expected_result || "-"}</div></div>
+              </div>
+            </div>
+            <div className="modal-footer">
+              <button className="btn btn-outline" onClick={() => setDetailId(null)}>关闭</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 用例表单 */}
+      {showForm && (
+        <div className="modal-overlay" onClick={() => setShowForm(false)}>
+          <div className="modal" onClick={e => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2>{editId ? "编辑用例" : "新增用例"}</h2>
+              <button className="modal-close" onClick={() => setShowForm(false)}>×</button>
+            </div>
+            <div className="modal-body">
+              <div className="form-row two-col">
+                <div className="form-group">
+                  <label>项目 <span className="required">*</span></label>
+                  <select value={form.project_id} onChange={e => setForm({ ...form, project_id: e.target.value, test_point_id: "" })}>
+                    <option value="">-- 选择 --</option>
+                    {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                  </select>
+                </div>
+                <div className="form-group">
+                  <label>测试点</label>
+                  <select value={form.test_point_id} onChange={e => setForm({ ...form, test_point_id: e.target.value })}>
+                    <option value="">-- 无 --</option>
+                    {pointOptions.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                  </select>
+                </div>
+              </div>
+              <div className="form-group">
+                <label>标题 <span className="required">*</span></label>
+                <input value={form.title} onChange={e => setForm({ ...form, title: e.target.value })} placeholder="用例标题" />
+              </div>
+              <div className="form-row">
+                <div className="form-group">
+                  <label>测试类型</label>
+                  <select value={form.test_type} onChange={e => setForm({ ...form, test_type: e.target.value })}>
+                    {Object.entries(TEST_TYPE_CN).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+                  </select>
+                </div>
+                <div className="form-group">
+                  <label>优先级</label>
+                  <select value={form.priority} onChange={e => setForm({ ...form, priority: e.target.value })}>
+                    <option value="P0">P0</option><option value="P1">P1</option><option value="P2">P2</option><option value="P3">P3</option>
+                  </select>
+                </div>
+                <div className="form-group">
+                  <label>严重程度</label>
+                  <select value={form.severity} onChange={e => setForm({ ...form, severity: e.target.value })}>
+                    <option value="critical">严重</option><option value="high">高</option><option value="medium">中</option><option value="low">低</option>
+                  </select>
+                </div>
+              </div>
+              <div className="form-group">
+                <label>描述</label>
+                <textarea value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} rows={2}></textarea>
+              </div>
+              <div className="form-group">
+                <label>前置条件</label>
+                <textarea value={form.preconditions} onChange={e => setForm({ ...form, preconditions: e.target.value })} rows={2}></textarea>
+              </div>
+              <div className="form-group">
+                <label>预期结果</label>
+                <textarea value={form.expected_result} onChange={e => setForm({ ...form, expected_result: e.target.value })} rows={2}></textarea>
+              </div>
+              <div className="form-row two-col">
+                <div className="form-group">
+                  <label>标签</label>
+                  <input value={form.tags} onChange={e => setForm({ ...form, tags: e.target.value })} placeholder="逗号分隔" />
+                </div>
+                <div className="form-group">
+                  <label>备注</label>
+                  <input value={form.notes} onChange={e => setForm({ ...form, notes: e.target.value })} />
+                </div>
+              </div>
+            </div>
+            <div className="modal-footer">
+              <button className="btn btn-outline" onClick={() => setShowForm(false)}>取消</button>
+              <button className="btn btn-primary" onClick={saveCase}>{editId ? "更新" : "创建"}</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+// ======================== AI 生成 ========================
+function AIGenerate({ onSwitchToCases }) {
+  const [projects, setProjects] = useState([]);
+  const [inputMode, setInputMode] = useState("file"); // file | text
+  const [form, setForm] = useState({
+    project_name: "",
+    project_description: "",
+    prd_context: "",
+    test_types: ["functional"],
+    files: [],
+  });
+  const [loading, setLoading] = useState(false);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState("");
+  const [expanded, setExpanded] = useState({});
+
+  // AI 对话
+  const [chatMessages, setChatMessages] = useState([]);
+  const [chatInput, setChatInput] = useState("");
+  const [chatLoading, setChatLoading] = useState(false);
+  const [selectedCaseIds, setSelectedCaseIds] = useState(new Set());
+
+  useEffect(() => { api.get("/projects").then(setProjects); }, []);
+
+  const toggleType = (t) => {
+    setForm(prev => {
+      const types = prev.test_types.includes(t)
+        ? prev.test_types.filter(x => x !== t)
+        : [...prev.test_types, t];
+      return { ...prev, test_types: types };
+    });
+  };
+
+  const generateFromText = async () => {
+    if (!form.project_name.trim()) { setError("请输入项目名称"); return; }
+    if (!form.prd_context.trim()) { setError("请输入需求文档内容"); return; }
+    if (form.test_types.length === 0) { setError("请至少勾选一种测试类型"); return; }
+    setError("");
+    setLoading(true);
+    setResult(null);
+    setChatMessages([]);
+    try {
+      const res = await api.post("/ai/generate", {
+        project_name: form.project_name,
+        project_description: form.project_description,
+        prd_context: form.prd_context,
+        test_types: form.test_types,
+      });
+      handleGenerateResult(res);
+    } catch (e) {
+      setError("生成失败：" + e.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const generateFromFile = async () => {
+    if (!form.project_name.trim()) { setError("请输入项目名称"); return; }
+    if (form.files.length === 0) { setError("请选择需求文档文件"); return; }
+    if (form.test_types.length === 0) { setError("请至少勾选一种测试类型"); return; }
+    setError("");
+    setLoading(true);
+    setResult(null);
+    setChatMessages([]);
+    try {
+      const fd = new FormData();
+      form.files.forEach(f => fd.append("files", f));
+      fd.append("project_name", form.project_name);
+      fd.append("project_description", form.project_description);
+      fd.append("test_types", form.test_types.join(","));
+      const resp = await fetch("/api/ai/generate-from-doc", { method: "POST", body: fd });
+      const res = await resp.json();
+      if (!resp.ok) throw new Error(res.detail || "生成失败");
+      handleGenerateResult(res);
+    } catch (e) {
+      setError("生成失败：" + e.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleGenerateResult = (res) => {
+    setResult(res);
+    const exp = {};
+    const walk = (nodes) => { nodes.forEach(n => { exp[n.id] = true; if (n.children) walk(n.children); }); };
+    if (res.points) walk(res.points);
+    setExpanded(exp);
+    setSelectedCaseIds(new Set());
+    api.get("/projects").then(setProjects);
+    setChatMessages([{ role: "system", content: "用例已生成完毕。你可以通过下方对话框对生成的测试点或用例进行修改，如：'把所有用例优先级改为P1'、'删除第3条用例'、'新增用例「XXX」'、'帮我分析用例分布'等。" }]);
+  };
+
+  // AI 对话
+  const sendChat = async () => {
+    if (!chatInput.trim() || !result) return;
+    const msg = chatInput.trim();
+    setChatInput("");
+    setChatMessages(prev => [...prev, { role: "user", content: msg }]);
+    setChatLoading(true);
+    try {
+      const res = await api.post("/ai/chat", {
+        project_id: result.project_id,
+        context: "",
+        message: msg,
+        target_ids: [...selectedCaseIds],
+        target_type: "case",
+      });
+      setChatMessages(prev => [...prev, { role: "assistant", content: res.reply, actions: res.actions }]);
+      // 刷新结果数据
+      if (res.actions && res.actions.length > 0) {
+        refreshResult(result.project_id);
+      }
+    } catch (e) {
+      setChatMessages(prev => [...prev, { role: "assistant", content: "对话失败：" + e.message }]);
+    } finally {
+      setChatLoading(false);
+    }
+  };
+
+  const refreshResult = async (projectId) => {
+    try {
+      const [points, cases] = await Promise.all([
+        api.get(`/test-points?project_id=${projectId}&tree=true`),
+        api.get(`/cases?project_id=${projectId}`),
+      ]);
+      setResult(prev => ({ ...prev, points, cases }));
+    } catch (e) { }
+  };
+
+  const toggleSelectCase = (id) => {
+    const ns = new Set(selectedCaseIds);
+    ns.has(id) ? ns.delete(id) : ns.add(id);
+    setSelectedCaseIds(ns);
+  };
+
+  const toggleExpand = (id) => setExpanded(prev => ({ ...prev, [id]: !prev[id] }));
+
+  const renderPointTree = (nodes, level = 0) => {
+    return nodes.map(node => (
+      <div key={node.id}>
+        <div className="tree-node" style={{ paddingLeft: level * 24 + "px", display: "flex", alignItems: "center", gap: 6, padding: "4px 0" }}>
+          {node.children && node.children.length > 0 ? (
+            <span onClick={() => toggleExpand(node.id)} style={{ cursor: "pointer", fontSize: 12 }}>{expanded[node.id] ? "▼" : "▶"}</span>
+          ) : <span style={{ width: 14 }}></span>}
+          <span style={{ fontSize: 13 }}>{node.name}</span>
+          <span className={"badge badge-" + node.priority.toLowerCase()} style={{ fontSize: 10 }}>{node.priority}</span>
+          <span style={{ fontSize: 11, color: "var(--gray-400)", marginLeft: 8 }}>{node.test_case_count} 条用例</span>
+        </div>
+        {node.children && node.children.length > 0 && expanded[node.id] && renderPointTree(node.children, level + 1)}
+      </div>
+    ));
+  };
+
+  const countAllNodes = (nodes) => {
+    let c = 0;
+    const walk = (n) => { n.forEach(x => { c++; if (x.children) walk(x.children); }); };
+    if (nodes) walk(nodes);
+    return c;
+  };
+
+  return (
+    <>
+      <div className="tabs-level1">
+        <button className="active">AI 生成用例</button>
+      </div>
+      <div className="main">
+        <div className="ai-panel">
+          <div className="ai-panel-header">
+            <div>
+              <h3>📋 上传需求文档或输入文本，自动拆分测试点并生成用例</h3>
+              <p>支持 Word/PDF 文件上传，AI 将按功能模块自动拆分为树形测试点，再逐点生成测试用例，并自动汇总到知识库</p>
+            </div>
+          </div>
+          <div className="ai-panel-body">
+            <div className="ai-form">
+              <div className="form-group">
+                <label>项目名称 <span className="required">*</span></label>
+                <select value={form.project_name} onChange={e => setForm({ ...form, project_name: e.target.value })}>
+                  <option value="">-- 新建或选择项目 --</option>
+                  {projects.map(p => <option key={p.id} value={p.name}>{p.name}</option>)}
+                  {form.project_name && !projects.find(p => p.name === form.project_name) && (
+                    <option value={form.project_name}>{form.project_name}（新建）</option>
+                  )}
+                </select>
+                <div className="form-hint">选择已有项目或输入新项目名称创建</div>
+              </div>
+              <div className="form-group">
+                <label>项目描述</label>
+                <input value={form.project_description} onChange={e => setForm({ ...form, project_description: e.target.value })} placeholder="简要描述项目内容" />
+              </div>
+              <div className="form-group full">
+                <label>输入方式</label>
+                <div style={{ display: "flex", gap: 0, marginBottom: 12 }}>
+                  <button className={"btn btn-sm" + (inputMode === "file" ? " btn-primary" : " btn-outline")}
+                    style={{ borderRadius: "2px 0 0 2px" }}
+                    onClick={() => setInputMode("file")}>📎 文件导入</button>
+                  <button className={"btn btn-sm" + (inputMode === "text" ? " btn-primary" : " btn-outline")}
+                    style={{ borderRadius: "0 2px 2px 0" }}
+                    onClick={() => setInputMode("text")}>📝 文本输入</button>
+                </div>
+              </div>
+              {inputMode === "file" ? (
+                <div className="form-group full">
+                  <label>上传需求文档 <span className="required">*</span>（支持多文件）</label>
+                  <div className="file-upload-area" style={{
+                    border: "2px dashed var(--gray-300)", borderRadius: 6, padding: "24px 20px",
+                    textAlign: "center", cursor: "pointer", transition: "all 0.15s",
+                    background: form.files.length > 0 ? "var(--primary-light)" : "var(--gray-50)"
+                  }}
+                    onDragOver={e => { e.preventDefault(); e.currentTarget.style.borderColor = "var(--primary)"; }}
+                    onDragLeave={e => { e.currentTarget.style.borderColor = "var(--gray-300)"; }}
+                    onDrop={e => { e.preventDefault(); e.currentTarget.style.borderColor = "var(--gray-300)"; if (e.dataTransfer.files.length > 0) setForm({ ...form, files: [...form.files, ...Array.from(e.dataTransfer.files)] }); }}
+                    onClick={() => document.getElementById("ai-file-input").click()}>
+                    <input id="ai-file-input" type="file" accept=".docx,.doc,.pdf,.txt" multiple style={{ display: "none" }}
+                      onChange={e => setForm({ ...form, files: [...form.files, ...Array.from(e.target.files)] })} />
+                    {form.files.length > 0 ? (
+                      <div>
+                        <div style={{ fontSize: 24, marginBottom: 8 }}>📄</div>
+                        <div style={{ fontSize: 14, fontWeight: 500, color: "var(--primary)" }}>已选择 {form.files.length} 个文件</div>
+                        <div style={{ fontSize: 12, color: "var(--gray-500)", marginTop: 4, marginBottom: 8 }}>
+                          总大小 {(form.files.reduce((s, f) => s + f.size, 0) / 1024).toFixed(1)} KB · 点击或拖拽继续添加
+                        </div>
+                        <div style={{ maxHeight: 120, overflowY: "auto", textAlign: "left", background: "white", borderRadius: 4, padding: "4px 8px" }}>
+                          {form.files.map((f, i) => (
+                            <div key={i} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "2px 0", fontSize: 12 }}>
+                              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>📎 {f.name} <span style={{ color: "var(--gray-400)" }}>({(f.size / 1024).toFixed(1)} KB)</span></span>
+                              <button className="btn-link danger" style={{ fontSize: 11 }} onClick={e => { e.stopPropagation(); setForm({ ...form, files: form.files.filter((_, j) => j !== i) }); }}>×</button>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ) : (
+                      <div>
+                        <div style={{ fontSize: 32, marginBottom: 8, color: "var(--gray-400)" }}>📂</div>
+                        <div style={{ fontSize: 13, color: "var(--gray-600)" }}>拖拽文件到此处，或点击选择文件（支持多选）</div>
+                        <div style={{ fontSize: 11, color: "var(--gray-400)", marginTop: 4 }}>支持 Word (.docx)、PDF、TXT 格式，可同时上传多个文件</div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="form-group full">
+                  <label>需求文档内容（PRD）<span className="required">*</span></label>
+                  <textarea value={form.prd_context} onChange={e => setForm({ ...form, prd_context: e.target.value })} placeholder="粘贴 PRD/需求文档内容，系统将自动分析并拆分测试点..." rows={8}></textarea>
+                </div>
+              )}
+              <div className="form-group full">
+                <label>测试类型 <span className="required">*</span></label>
+                <div className="checkbox-group">
+                  {Object.entries(TEST_TYPE_CN).map(([k, v]) => (
+                    <label key={k}>
+                      <input type="checkbox" checked={form.test_types.includes(k)} onChange={() => toggleType(k)} />
+                      {v}
+                    </label>
+                  ))}
+                </div>
+                <div className="form-hint">勾选需要生成的测试类型，系统将仅生成对应类型的测试点和用例</div>
+              </div>
+              <div className="full" style={{ textAlign: "right" }}>
+                <button className="btn btn-primary" onClick={inputMode === "file" ? generateFromFile : generateFromText} disabled={loading}>
+                  {loading ? "⏳ 解析中..." : "🚀 开始生成"}
+                </button>
+              </div>
+            </div>
+
+            {error && <div style={{ marginTop: 12, padding: 10, background: "var(--danger-bg)", color: "var(--danger)", borderRadius: 2, fontSize: 13 }}>{error}</div>}
+            {loading && <div className="loading"><div className="spinner"></div><p style={{ marginTop: 8, fontSize: 13, color: "var(--gray-500)" }}>正在解析文档，拆分测试点并生成用例...完成后将自动汇总到知识库</p></div>}
+          </div>
+        </div>
+
+        {result && (
+          <>
+            {/* 生成结果概览 */}
+            <div className="panel">
+              <div className="panel-header">
+                <h3>📊 生成结果 — 项目「{form.project_name}」</h3>
+                <span style={{ fontSize: 12, color: "var(--gray-500)" }}>
+                  {countAllNodes(result.points)} 个测试点，{result.cases.length} 条用例
+                  <button className="btn btn-outline btn-xs" style={{ marginLeft: 8 }} onClick={onSwitchToCases}>前往用例管理查看 →</button>
+                </span>
+              </div>
+            </div>
+
+            {/* 测试点树形结构 */}
+            <div className="panel">
+              <div className="panel-header">
+                <h3>🌲 测试点树形结构</h3>
+              </div>
+              <div className="panel-body">
+                {result.points && result.points.length > 0 ? renderPointTree(result.points) : <div className="empty">无测试点</div>}
+              </div>
+            </div>
+
+            {/* 生成的用例列表（可勾选） */}
+            <div className="panel">
+              <div className="panel-header">
+                <h3>📝 生成的用例 ({result.cases.length})</h3>
+                <span style={{ fontSize: 11, color: "var(--gray-400)" }}>勾选用例后可通过下方 AI 对话进行修改</span>
+              </div>
+              <div className="panel-body no-padding">
+                <div className="table-wrapper">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th style={{ width: 30 }}><input type="checkbox" checked={selectedCaseIds.size === result.cases.length && result.cases.length > 0} onChange={() => {
+                          if (selectedCaseIds.size === result.cases.length) setSelectedCaseIds(new Set());
+                          else setSelectedCaseIds(new Set(result.cases.map(c => c.id)));
+                        }} /></th>
+                        <th>ID</th>
+                        <th>标题</th>
+                        <th>测试点</th>
+                        <th>类型</th>
+                        <th>优先级</th>
+                        <th>严重程度</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {result.cases.map(c => (
+                        <tr key={c.id} className={selectedCaseIds.has(c.id) ? "selected" : ""}>
+                          <td><input type="checkbox" checked={selectedCaseIds.has(c.id)} onChange={() => toggleSelectCase(c.id)} /></td>
+                          <td>{c.id}</td>
+                          <td>{c.title}</td>
+                          <td>{c.test_point_name || "-"}</td>
+                          <td>{TEST_TYPE_CN[c.test_type] || c.test_type}</td>
+                          <td><span className={"badge badge-" + c.priority.toLowerCase()}>{c.priority}</span></td>
+                          <td>{c.severity}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+
+            {/* AI 对话面板 */}
+            <div className="panel">
+              <div className="panel-header">
+                <h3>💬 AI 对话修改</h3>
+                <span style={{ fontSize: 11, color: "var(--gray-400)" }}>
+                  {selectedCaseIds.size > 0 ? `已选中 ${selectedCaseIds.size} 条用例` : "未选中用例（将操作全部）"}
+                </span>
+              </div>
+              <div className="panel-body" style={{ maxHeight: 300, overflowY: "auto" }}>
+                {chatMessages.map((msg, i) => (
+                  <div key={i} style={{
+                    marginBottom: 10, padding: "8px 12px", borderRadius: 4, fontSize: 13,
+                    background: msg.role === "user" ? "var(--primary-bg)" : msg.role === "system" ? "var(--success-bg)" : "var(--gray-50)",
+                    borderLeft: msg.role === "user" ? "3px solid var(--primary)" : msg.role === "system" ? "3px solid var(--success)" : "3px solid var(--gray-300)",
+                  }}>
+                    <div style={{ fontSize: 11, color: "var(--gray-400)", marginBottom: 4 }}>
+                      {msg.role === "user" ? "👤 你" : msg.role === "system" ? "🤖 系统" : "🤖 AI 助手"}
+                    </div>
+                    <div style={{ whiteSpace: "pre-wrap", color: "var(--gray-800)" }}>{msg.content}</div>
+                    {msg.actions && msg.actions.length > 0 && (
+                      <div style={{ marginTop: 6, fontSize: 11, color: "var(--primary)" }}>
+                        ✅ 已执行 {msg.actions.length} 个操作
+                      </div>
+                    )}
+                  </div>
+                ))}
+                {chatLoading && <div style={{ textAlign: "center", padding: 8 }}><div className="spinner" style={{ width: 20, height: 20 }}></div></div>}
+              </div>
+              <div style={{ padding: "8px 16px", borderTop: "1px solid var(--gray-200)", display: "flex", gap: 8 }}>
+                <input
+                  style={{ flex: 1, padding: "6px 10px", border: "1px solid var(--gray-300)", borderRadius: 2, fontSize: 13, fontFamily: "var(--font)", outline: "none" }}
+                  placeholder="输入修改指令，如：把所有用例优先级改为P1..."
+                  value={chatInput}
+                  onChange={e => setChatInput(e.target.value)}
+                  onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); } }}
+                />
+                <button className="btn btn-primary btn-sm" onClick={sendChat} disabled={chatLoading || !chatInput.trim()}>发送</button>
+              </div>
+              <div style={{ padding: "4px 16px 8px", fontSize: 11, color: "var(--gray-400)" }}>
+                支持指令：修改优先级/严重程度、批量删除、修改标题、新增用例/测试点、统计分析
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+    </>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
