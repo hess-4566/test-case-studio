@@ -33,18 +33,48 @@ const api = {
 
 // ======================== App Root ========================
 function App() {
-  const [menu, setMenu] = useState("cases"); // cases | ai | projects | knowledge
+  const [menu, setMenu] = useState("project-cases"); // project-cases | ai | knowledge
+  const [aiChatOpen, setAiChatOpen] = useState(false);
+  const [aiProvider, setAiProvider] = useState("codebuddy");
+  const [aiContextProjectId, setAiContextProjectId] = useState(null);
+  const [aiContextProjectName, setAiContextProjectName] = useState("");
+  const [refreshTrigger, setRefreshTrigger] = useState(0);
+
+  // 获取 AI 配置
+  useEffect(() => {
+    api.get("/ai/config").then(cfg => {
+      setAiProvider(cfg.provider || "codebuddy");
+    }).catch(() => {});
+  }, []);
+
+  // 提供全局的 AI 对话触发方法
+  const openAiChat = (projectId, projectName) => {
+    setAiContextProjectId(projectId);
+    setAiContextProjectName(projectName);
+    setAiChatOpen(true);
+  };
+
+  const triggerRefresh = () => setRefreshTrigger(t => t + 1);
 
   return (
     <div className="app-container">
       <Sidebar menu={menu} onMenuChange={setMenu} />
       <div className="main-wrapper">
         <Topbar menu={menu} />
-        {menu === "cases" && <CaseManagement />}
-        {menu === "ai" && <AIGenerate onSwitchToCases={() => setMenu("cases")} />}
-        {menu === "projects" && <ProjectManagement />}
+        {menu === "project-cases" && <ProjectCaseManagement key={"pc-" + refreshTrigger} onOpenAiChat={openAiChat} />}
+        {menu === "ai" && <AIGenerate key={"ai-" + refreshTrigger} onSwitchToCases={() => setMenu("project-cases")} onOpenAiChat={openAiChat} />}
         {menu === "knowledge" && <KnowledgeManagement />}
       </div>
+      {/* 全局 AI 悬浮按钮 */}
+      <AIFloatingButton
+        isOpen={aiChatOpen}
+        onToggle={() => setAiChatOpen(!aiChatOpen)}
+        projectId={aiContextProjectId}
+        projectName={aiContextProjectName}
+        provider={aiProvider}
+        onProviderChange={setAiProvider}
+        onRefresh={triggerRefresh}
+      />
     </div>
   );
 }
@@ -59,11 +89,8 @@ function Sidebar({ menu, onMenuChange }) {
       </div>
       <div className="sidebar-nav">
         <div className="sidebar-section-title">主菜单</div>
-        <div className={"sidebar-item" + (menu === "projects" ? " active" : "")} onClick={() => onMenuChange("projects")}>
-          <span className="icon">📁</span> 项目管理
-        </div>
-        <div className={"sidebar-item" + (menu === "cases" ? " active" : "")} onClick={() => onMenuChange("cases")}>
-          <span className="icon">📋</span> 用例管理
+        <div className={"sidebar-item" + (menu === "project-cases" ? " active" : "")} onClick={() => onMenuChange("project-cases")}>
+          <span className="icon">📁</span> 项目用例管理
         </div>
         <div className={"sidebar-item" + (menu === "ai" ? " active" : "")} onClick={() => onMenuChange("ai")}>
           <span className="icon">🤖</span> AI 生成
@@ -80,7 +107,7 @@ function Sidebar({ menu, onMenuChange }) {
 
 // ======================== Topbar ========================
 function Topbar({ menu }) {
-  const titles = { projects: "项目管理", cases: "用例管理", ai: "AI 生成用例", knowledge: "知识库管理" };
+  const titles = { "project-cases": "项目用例管理", ai: "AI 生成用例", knowledge: "知识库管理" };
   return (
     <div className="topbar">
       <div className="topbar-breadcrumb">
@@ -90,8 +117,11 @@ function Topbar({ menu }) {
   );
 }
 
-// ======================== 项目管理 ========================
-function ProjectManagement() {
+// ======================== 项目用例管理（合并项目管理 + 用例管理） ========================
+function ProjectCaseManagement({ onOpenAiChat }) {
+  const [tab, setTab] = useState("list"); // list | points | cases
+  const [viewProjectId, setViewProjectId] = useState(null);
+  const [viewProjectName, setViewProjectName] = useState("");
   const [projects, setProjects] = useState([]);
   const [showForm, setShowForm] = useState(false);
   const [editId, setEditId] = useState(null);
@@ -144,152 +174,197 @@ function ProjectManagement() {
     loadProjects();
   };
 
+  const handleViewCases = (projectId, projectName) => {
+    setViewProjectId(projectId);
+    setViewProjectName(projectName);
+    setTab("points");
+  };
+
+  const handleBackToList = () => {
+    setTab("list");
+    setViewProjectId(null);
+    loadProjects();
+  };
+
   return (
     <>
       <div className="tabs-level1">
-        <button className="active">项目列表</button>
+        <button className={tab === "list" ? "active" : ""} onClick={() => setTab("list")}>项目列表</button>
+        <button className={tab === "points" ? "active" : ""} onClick={() => setTab("points")}>测试点列表</button>
+        <button className={tab === "cases" ? "active" : ""} onClick={() => setTab("cases")}>用例列表</button>
       </div>
       <div className="main">
-        <div className="toolbar">
-          <span className="spacer"></span>
-          <button className="btn btn-primary btn-sm" onClick={openCreate}>+ 新建项目</button>
-        </div>
-
-        <div className="panel">
-          <div className="panel-body no-padding">
-            <div className="table-wrapper">
-              <table>
-                <thead>
-                  <tr>
-                    <th style={{ width: 40 }}>ID</th>
-                    <th style={{ width: "15%" }}>项目名称</th>
-                    <th style={{ width: "10%" }}>版本</th>
-                    <th style={{ width: "10%" }}>所属 Tick</th>
-                    <th style={{ width: "8%" }}>负责人</th>
-                    <th style={{ width: "8%" }}>提测时间</th>
-                    <th style={{ width: "8%" }}>上线时间</th>
-                    <th style={{ width: "6%" }}>状态</th>
-                    <th style={{ width: "6%" }}>测试点</th>
-                    <th style={{ width: "5%" }}>用例</th>
-                    <th style={{ width: "12%" }}>操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {projects.length === 0 ? (
-                    <tr><td colSpan="11"><div className="empty">暂无项目，点击"新建项目"创建</div></td></tr>
-                  ) : projects.map(p => (
-                    <tr key={p.id}>
-                      <td>{p.id}</td>
-                      <td><strong>{p.name}</strong></td>
-                      <td>{p.version || "-"}</td>
-                      <td>{p.tick || "-"}</td>
-                      <td>{p.owner || "-"}</td>
-                      <td>{p.test_start_date || "-"}</td>
-                      <td>{p.release_date || "-"}</td>
-                      <td><span className={"badge " + (p.status === "active" ? "badge-p0" : p.status === "completed" ? "badge-p2" : "badge-p3")}>{PROJECT_STATUS_CN[p.status] || p.status}</span></td>
-                      <td>{p.test_point_count}</td>
-                      <td>{p.test_case_count}</td>
-                      <td>
-                        <div className="actions">
-                          <button className="btn-link" onClick={() => openEdit(p)}>编辑</button>
-                          <span className="sep">|</span>
-                          <button className="btn-link danger" onClick={() => deleteProject(p.id, p.name)}>删除</button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+        {tab === "list" && (
+          <>
+            <div className="toolbar">
+              <span className="spacer"></span>
+              <button className="btn btn-primary btn-sm" onClick={openCreate}>+ 新建项目</button>
             </div>
-            <div className="table-footer">共 {projects.length} 个项目</div>
-          </div>
-        </div>
 
-        {/* 项目表单弹窗 */}
-        {showForm && (
-          <div className="modal-overlay" onClick={() => setShowForm(false)}>
-            <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 620 }}>
-              <div className="modal-header">
-                <h2>{editId ? "编辑项目" : "新建项目"}</h2>
-                <button className="modal-close" onClick={() => setShowForm(false)}>×</button>
-              </div>
-              <div className="modal-body">
-                <div className="form-row two-col">
-                  <div className="form-group">
-                    <label>项目名称 <span className="required">*</span></label>
-                    <input value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} placeholder="如：门店公告系统" />
-                  </div>
-                  <div className="form-group">
-                    <label>版本号</label>
-                    <input value={form.version} onChange={e => setForm({ ...form, version: e.target.value })} placeholder="如：v1.0.0" />
-                  </div>
+            <div className="panel">
+              <div className="panel-body no-padding">
+                <div className="table-wrapper">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th style={{ width: 40 }}>ID</th>
+                        <th style={{ width: "13%" }}>项目名称</th>
+                        <th style={{ width: "8%" }}>版本</th>
+                        <th style={{ width: "8%" }}>所属 Tick</th>
+                        <th style={{ width: "7%" }}>负责人</th>
+                        <th style={{ width: "7%" }}>提测时间</th>
+                        <th style={{ width: "7%" }}>上线时间</th>
+                        <th style={{ width: "5%" }}>状态</th>
+                        <th style={{ width: "5%" }}>测试点</th>
+                        <th style={{ width: "5%" }}>用例</th>
+                        <th style={{ width: "15%" }}>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {projects.length === 0 ? (
+                        <tr><td colSpan="11"><div className="empty">暂无项目，点击"新建项目"创建</div></td></tr>
+                      ) : projects.map(p => (
+                        <tr key={p.id}>
+                          <td>{p.id}</td>
+                          <td><strong>{p.name}</strong></td>
+                          <td>{p.version || "-"}</td>
+                          <td>{p.tick || "-"}</td>
+                          <td>{p.owner || "-"}</td>
+                          <td>{p.test_start_date || "-"}</td>
+                          <td>{p.release_date || "-"}</td>
+                          <td><span className={"badge " + (p.status === "active" ? "badge-p0" : p.status === "completed" ? "badge-p2" : "badge-p3")}>{PROJECT_STATUS_CN[p.status] || p.status}</span></td>
+                          <td>{p.test_point_count}</td>
+                          <td>{p.test_case_count}</td>
+                          <td>
+                            <div className="actions">
+                              <button className="btn-link" onClick={() => handleViewCases(p.id, p.name)}>用例</button>
+                              <span className="sep">|</span>
+                              <button className="btn-link" onClick={() => openEdit(p)}>编辑</button>
+                              <span className="sep">|</span>
+                              <button className="btn-link danger" onClick={() => deleteProject(p.id, p.name)}>删除</button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
-                <div className="form-row two-col">
-                  <div className="form-group">
-                    <label>所属 Tick</label>
-                    <input value={form.tick} onChange={e => setForm({ ...form, tick: e.target.value })} placeholder="如：2025Q1 / Sprint 25" />
-                  </div>
-                  <div className="form-group">
-                    <label>负责人</label>
-                    <input value={form.owner} onChange={e => setForm({ ...form, owner: e.target.value })} placeholder="负责人姓名" />
-                  </div>
-                </div>
-                <div className="form-row three-col">
-                  <div className="form-group">
-                    <label>提测时间</label>
-                    <input type="date" value={form.test_start_date} onChange={e => setForm({ ...form, test_start_date: e.target.value })} />
-                  </div>
-                  <div className="form-group">
-                    <label>上线时间</label>
-                    <input type="date" value={form.release_date} onChange={e => setForm({ ...form, release_date: e.target.value })} />
-                  </div>
-                  <div className="form-group">
-                    <label>状态</label>
-                    <select value={form.status} onChange={e => setForm({ ...form, status: e.target.value })}>
-                      <option value="active">进行中</option>
-                      <option value="completed">已完成</option>
-                      <option value="archived">已归档</option>
-                    </select>
-                  </div>
-                </div>
-                <div className="form-group">
-                  <label>项目描述</label>
-                  <textarea value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} placeholder="简要描述项目内容与范围" rows={3}></textarea>
-                </div>
-              </div>
-              <div className="modal-footer">
-                <button className="btn btn-outline" onClick={() => setShowForm(false)}>取消</button>
-                <button className="btn btn-primary" onClick={saveProject}>{editId ? "保存修改" : "创建项目"}</button>
+                <div className="table-footer">共 {projects.length} 个项目</div>
               </div>
             </div>
-          </div>
+
+            {/* 项目表单弹窗 */}
+            {showForm && (
+              <div className="modal-overlay" onClick={() => setShowForm(false)}>
+                <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 620 }}>
+                  <div className="modal-header">
+                    <h2>{editId ? "编辑项目" : "新建项目"}</h2>
+                    <button className="modal-close" onClick={() => setShowForm(false)}>×</button>
+                  </div>
+                  <div className="modal-body">
+                    <div className="form-row two-col">
+                      <div className="form-group">
+                        <label>项目名称 <span className="required">*</span></label>
+                        <input value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} placeholder="如：门店公告系统" />
+                      </div>
+                      <div className="form-group">
+                        <label>版本号</label>
+                        <input value={form.version} onChange={e => setForm({ ...form, version: e.target.value })} placeholder="如：v1.0.0" />
+                      </div>
+                    </div>
+                    <div className="form-row two-col">
+                      <div className="form-group">
+                        <label>所属 Tick</label>
+                        <input value={form.tick} onChange={e => setForm({ ...form, tick: e.target.value })} placeholder="如：2025Q1 / Sprint 25" />
+                      </div>
+                      <div className="form-group">
+                        <label>负责人</label>
+                        <input value={form.owner} onChange={e => setForm({ ...form, owner: e.target.value })} placeholder="负责人姓名" />
+                      </div>
+                    </div>
+                    <div className="form-row three-col">
+                      <div className="form-group">
+                        <label>提测时间</label>
+                        <input type="date" value={form.test_start_date} onChange={e => setForm({ ...form, test_start_date: e.target.value })} />
+                      </div>
+                      <div className="form-group">
+                        <label>上线时间</label>
+                        <input type="date" value={form.release_date} onChange={e => setForm({ ...form, release_date: e.target.value })} />
+                      </div>
+                      <div className="form-group">
+                        <label>状态</label>
+                        <select value={form.status} onChange={e => setForm({ ...form, status: e.target.value })}>
+                          <option value="active">进行中</option>
+                          <option value="completed">已完成</option>
+                          <option value="archived">已归档</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div className="form-group">
+                      <label>项目描述</label>
+                      <textarea value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} placeholder="简要描述项目内容与范围" rows={3}></textarea>
+                    </div>
+                  </div>
+                  <div className="modal-footer">
+                    <button className="btn btn-outline" onClick={() => setShowForm(false)}>取消</button>
+                    <button className="btn btn-primary" onClick={saveProject}>{editId ? "保存修改" : "创建项目"}</button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </>
         )}
+
+        {tab === "points" && <TestPointList defaultProjectId={viewProjectId} defaultProjectName={viewProjectName} onBackToOverview={handleBackToList} />}
+        {tab === "cases" && <TestCaseList defaultProjectId={viewProjectId} defaultProjectName={viewProjectName} onBackToOverview={handleBackToList} />}
       </div>
     </>
   );
 }
 
-// ======================== 知识库管理 ========================
+// ======================== 知识库管理（四维度分类 + 质量仪表盘） ========================
 function KnowledgeManagement() {
   const [entries, setEntries] = useState([]);
+  const [stats, setStats] = useState(null);
   const [loading, setLoading] = useState(false);
   const [showUpload, setShowUpload] = useState(false);
   const [showDetail, setShowDetail] = useState(null);
   const [projects, setProjects] = useState([]);
-  const [uploadForm, setUploadForm] = useState({ project_id: "", files: [] });
+  const [uploadForm, setUploadForm] = useState({ project_id: "", knowledge_type: "business", business_scope: "", files: [] });
+  const [filterType, setFilterType] = useState("");       // 四维度筛选
+  const [filterDeprecated, setFilterDeprecated] = useState(""); // 过时筛选
+  const [filterVector, setFilterVector] = useState("");    // 向量化筛选
+  const [search, setSearch] = useState("");
 
   useEffect(() => {
-    api.get("/knowledge-base").then(setEntries);
+    loadEntries();
+    api.get("/knowledge-base/stats").then(setStats).catch(() => {});
     api.get("/projects").then(setProjects);
   }, []);
 
-  const refresh = () => api.get("/knowledge-base").then(setEntries);
+  const loadEntries = () => {
+    let params = [];
+    if (filterType) params.push(`knowledge_type=${filterType}`);
+    if (filterDeprecated !== "") params.push(`is_deprecated=${filterDeprecated}`);
+    if (filterVector !== "") params.push(`vector_ready=${filterVector}`);
+    if (search) params.push(`search=${encodeURIComponent(search)}`);
+    api.get("/knowledge-base" + (params.length ? "?" + params.join("&") : "")).then(setEntries);
+  };
+
+  useEffect(() => { loadEntries(); }, [filterType, filterDeprecated, filterVector, search]);
+
+  const refreshAll = () => {
+    loadEntries();
+    api.get("/knowledge-base/stats").then(setStats).catch(() => {});
+  };
 
   const handleUpload = async () => {
     if (uploadForm.files.length === 0) return alert("请选择文件");
     const fd = new FormData();
     uploadForm.files.forEach(f => fd.append("files", f));
     if (uploadForm.project_id) fd.append("project_id", uploadForm.project_id);
+    fd.append("knowledge_type", uploadForm.knowledge_type);
+    fd.append("business_scope", uploadForm.business_scope);
     setLoading(true);
     try {
       const resp = await fetch("/api/knowledge-base/upload", { method: "POST", body: fd });
@@ -300,8 +375,8 @@ function KnowledgeManagement() {
         : `成功上传 ${data.uploaded} 个文件`;
       alert(msg);
       setShowUpload(false);
-      setUploadForm({ project_id: "", files: [] });
-      refresh();
+      setUploadForm({ project_id: "", knowledge_type: "business", business_scope: "", files: [] });
+      refreshAll();
     } catch (e) {
       alert("上传失败：" + e.message);
     } finally {
@@ -321,19 +396,85 @@ function KnowledgeManagement() {
   const deleteEntry = async (id, title) => {
     if (!confirm(`确定删除知识库条目「${title}」？`)) return;
     await api.del(`/knowledge-base/${id}`);
-    refresh();
+    refreshAll();
     if (showDetail && showDetail.id === id) setShowDetail(null);
   };
 
   const sourceTypeCN = { upload: "上传", ai_summary: "AI 总结", manual: "手动" };
+  const knowledgeTypeCN = { business: "业务知识", technical: "技术规范", test_asset: "测试资产", quality_feedback: "质量反馈" };
+  const knowledgeTypeIcon = { business: "📋", technical: "⚙️", test_asset: "🧪", quality_feedback: "🐛" };
+
+  const getQualityLevel = (score) => score >= 70 ? "high" : score >= 40 ? "medium" : "low";
+  const getQualityLabel = (score) => score >= 70 ? "优秀" : score >= 40 ? "一般" : "待优化";
 
   return (
     <>
       <div className="tabs-level1">
-        <button className="active">知识库列表</button>
+        <button className="active">知识库管理</button>
       </div>
       <div className="main">
+        {/* 仪表盘 */}
+        {stats && (
+          <div className="kb-dashboard">
+            <div className="kb-dash-card">
+              <div className="kb-dash-label">知识总量</div>
+              <div className="kb-dash-value">{stats.total_entries}</div>
+              <div className="kb-dash-sub">{stats.deprecated_count} 条已过时</div>
+            </div>
+            <div className="kb-dash-card">
+              <div className="kb-dash-label">向量化就绪</div>
+              <div className="kb-dash-value">{stats.vectorized_count}<span style={{ fontSize: 14, color: "var(--gray-400)" }}>/{stats.total_entries}</span></div>
+              <div className="kb-dash-sub">RAG 可用率 {stats.total_entries > 0 ? Math.round(stats.vectorized_count / stats.total_entries * 100) : 0}%</div>
+            </div>
+            <div className="kb-dash-card">
+              <div className="kb-dash-label">平均质量评分</div>
+              <div className="kb-dash-value">{stats.avg_quality_score}<span style={{ fontSize: 14, color: "var(--gray-400)" }}>/100</span></div>
+              <div className="kb-dash-sub">总切片 {stats.total_chunks} 个</div>
+            </div>
+            <div className="kb-dash-card">
+              <div className="kb-dash-label">四维度分布</div>
+              <div style={{ fontSize: 13, marginTop: 4 }}>
+                <span style={{ color: "#6366F1" }}>业务 {(stats.by_type?.business || 0)}</span>
+                {" · "}
+                <span style={{ color: "#0891B2" }}>技术 {(stats.by_type?.technical || 0)}</span>
+                {" · "}
+                <span style={{ color: "#059669" }}>资产 {(stats.by_type?.test_asset || 0)}</span>
+                {" · "}
+                <span style={{ color: "#D97706" }}>反馈 {(stats.by_type?.quality_feedback || 0)}</span>
+              </div>
+              <div className="kb-type-dist">
+                {stats.total_entries > 0 && (() => {
+                  const types = ["business", "technical", "test_asset", "quality_feedback"];
+                  return types.map(t => (
+                    <div key={t} className={"kb-type-dist-seg " + t}
+                      style={{ width: ((stats.by_type?.[t] || 0) / stats.total_entries * 100) + "%" }}></div>
+                  ));
+                })()}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 筛选 + 操作 */}
         <div className="toolbar">
+          <div className="kb-filter-tags">
+            <button className={"kb-filter-tag" + (filterType === "" ? " active" : "")} onClick={() => setFilterType("")}>全部</button>
+            <button className={"kb-filter-tag" + (filterType === "business" ? " active-business" : "")} onClick={() => setFilterType(filterType === "business" ? "" : "business")}>📋 业务知识</button>
+            <button className={"kb-filter-tag" + (filterType === "technical" ? " active-technical" : "")} onClick={() => setFilterType(filterType === "technical" ? "" : "technical")}>⚙️ 技术规范</button>
+            <button className={"kb-filter-tag" + (filterType === "test_asset" ? " active-test_asset" : "")} onClick={() => setFilterType(filterType === "test_asset" ? "" : "test_asset")}>🧪 测试资产</button>
+            <button className={"kb-filter-tag" + (filterType === "quality_feedback" ? " active-quality_feedback" : "")} onClick={() => setFilterType(filterType === "quality_feedback" ? "" : "quality_feedback")}>🐛 质量反馈</button>
+          </div>
+          <input placeholder="搜索标题/摘要/标签..." value={search} onChange={e => setSearch(e.target.value)} style={{ width: 200 }} />
+          <select value={filterDeprecated} onChange={e => setFilterDeprecated(e.target.value)} style={{ width: 110 }}>
+            <option value="">全部状态</option>
+            <option value="0">有效</option>
+            <option value="1">已过时</option>
+          </select>
+          <select value={filterVector} onChange={e => setFilterVector(e.target.value)} style={{ width: 110 }}>
+            <option value="">向量化</option>
+            <option value="1">已就绪</option>
+            <option value="0">未处理</option>
+          </select>
           <span className="spacer"></span>
           <button className="btn btn-primary btn-sm" onClick={() => setShowUpload(true)}>+ 上传文档</button>
         </div>
@@ -347,57 +488,91 @@ function KnowledgeManagement() {
           </div>
         ) : (
           <div className="kb-grid">
-            {entries.map(e => (
-              <div key={e.id} className="kb-card" onClick={() => setShowDetail(e)}>
-                <div className="kb-card-header">
-                  <div className="kb-card-icon">{e.source_type === "ai_summary" ? "🤖" : "📄"}</div>
-                  <div className="kb-card-info">
-                    <h4>{e.title}</h4>
-                    <div className="kb-card-type">
-                      {sourceTypeCN[e.source_type] || e.source_type}
-                      {e.source_filename ? ` · ${e.source_filename}` : ""}
+            {entries.map(e => {
+              const kt = e.knowledge_type || "business";
+              const qualityLvl = getQualityLevel(e.quality_score || 0);
+              return (
+                <div key={e.id} className={"kb-card border-" + kt} onClick={() => setShowDetail(e)}>
+                  <div className="kb-card-header">
+                    <div className={"kb-card-icon bg-" + kt}>{knowledgeTypeIcon[kt] || "📄"}</div>
+                    <div className="kb-card-info">
+                      <h4>{e.title}</h4>
+                      <div className="kb-card-type">
+                        <span style={{ fontWeight: 600, color: "var(--gray-700)" }}>{knowledgeTypeCN[kt] || kt}</span>
+                        {e.business_scope && <span style={{ color: "var(--gray-400)" }}>· {e.business_scope}</span>}
+                        {e.source_filename && <span style={{ color: "var(--gray-400)" }}>· {e.source_filename}</span>}
+                      </div>
                     </div>
                   </div>
+                  <div className="kb-card-desc">
+                    {e.summary ? e.summary.substring(0, 120) + (e.summary.length > 120 ? "..." : "") : (e.raw_content ? e.raw_content.substring(0, 120) + "..." : "暂无内容")}
+                  </div>
+                  {/* 质量评分 */}
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
+                    <span style={{ fontSize: 11, color: "var(--gray-400)" }}>质量</span>
+                    <span style={{ fontSize: 12, fontWeight: 600, color: qualityLvl === "high" ? "#059669" : qualityLvl === "medium" ? "#D97706" : "#DC2626" }}>
+                      {e.quality_score || 0}分 {getQualityLabel(e.quality_score || 0)}
+                    </span>
+                    {e.vector_ready ? <span className="kb-rag-status ready">RAG就绪</span> : <span className="kb-rag-status pending">未向量化</span>}
+                    {e.is_deprecated ? <span className="kb-rag-status deprecated">已过时</span> : null}
+                  </div>
+                  <div className="kb-quality-bar">
+                    <div className={"kb-quality-bar-fill " + qualityLvl} style={{ width: (e.quality_score || 0) + "%" }}></div>
+                  </div>
+                  <div className="kb-card-footer">
+                    <span className="kb-card-meta">
+                      {e.case_count > 0 && <span className="kb-card-count">📝 {e.case_count} 用例</span>}
+                      {e.point_count > 0 && <span className="kb-card-count">🌲 {e.point_count} 测试点</span>}
+                      {e.chunk_count > 0 && <span style={{ color: "var(--gray-400)" }}>📦 {e.chunk_count} 切片</span>}
+                      {e.version && <span>v{e.version}</span>}
+                    </span>
+                    <span>{e.project_name || "未关联项目"}</span>
+                  </div>
                 </div>
-                <div className="kb-card-desc">
-                  {e.summary ? e.summary.substring(0, 120) + (e.summary.length > 120 ? "..." : "") : (e.raw_content ? e.raw_content.substring(0, 120) + "..." : "暂无内容")}
-                </div>
-                <div className="kb-card-footer">
-                  <span className="kb-card-meta">
-                    {e.case_count > 0 && <span className="kb-card-count">📝 {e.case_count} 用例</span>}
-                    {e.point_count > 0 && <span className="kb-card-count">🌲 {e.point_count} 测试点</span>}
-                    {e.version && <span>v{e.version}</span>}
-                  </span>
-                  <span>{e.project_name || "未关联项目"}</span>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
 
         <div className="table-footer" style={{ marginTop: 8 }}>共 {entries.length} 条知识</div>
       </div>
 
-      {/* 上传弹窗 */}
+      {/* 上传弹窗（支持四维度分类） */}
       {showUpload && (
         <div className="modal-overlay" onClick={() => setShowUpload(false)}>
-          <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 520 }}>
+          <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 560 }}>
             <div className="modal-header">
               <h2>上传文档到知识库</h2>
               <button className="modal-close" onClick={() => setShowUpload(false)}>×</button>
             </div>
             <div className="modal-body">
+              <div className="form-row two-col">
+                <div className="form-group">
+                  <label>关联项目</label>
+                  <select value={uploadForm.project_id} onChange={e => setUploadForm({ ...uploadForm, project_id: e.target.value })}>
+                    <option value="">-- 不关联 --</option>
+                    {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                  </select>
+                </div>
+                <div className="form-group">
+                  <label>知识类型 <span className="required">*</span></label>
+                  <select value={uploadForm.knowledge_type} onChange={e => setUploadForm({ ...uploadForm, knowledge_type: e.target.value })}>
+                    <option value="business">📋 业务知识 (PRD/用户故事)</option>
+                    <option value="technical">⚙️ 技术规范 (API/数据库)</option>
+                    <option value="test_asset">🧪 测试资产 (历史用例)</option>
+                    <option value="quality_feedback">🐛 质量反馈 (缺陷/故障)</option>
+                  </select>
+                </div>
+              </div>
               <div className="form-group">
-                <label>关联项目</label>
-                <select value={uploadForm.project_id} onChange={e => setUploadForm({ ...uploadForm, project_id: e.target.value })}>
-                  <option value="">-- 不关联 --</option>
-                  {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-                </select>
+                <label>业务范围 / 所属子系统</label>
+                <input value={uploadForm.business_scope} onChange={e => setUploadForm({ ...uploadForm, business_scope: e.target.value })} placeholder="如：公告系统、订单系统、库存管理" />
+                <div className="form-hint">用于分类归档和 RAG 检索时的上下文过滤</div>
               </div>
               <div className="form-group">
                 <label>选择文件 <span className="required">*</span>（支持多选）</label>
                 <input type="file" accept=".docx,.doc,.pdf,.txt" multiple onChange={handleFileSelect} />
-                <div className="form-hint">支持 Word (.docx)、PDF、TXT 格式，可同时选择多个文件</div>
+                <div className="form-hint">支持 Word (.docx)、PDF、TXT 格式，可同时选择多个文件。上传后将自动分析质量评分。</div>
               </div>
               {uploadForm.files.length > 0 && (
                 <div style={{ background: "var(--gray-50)", borderRadius: 4, padding: "8px 12px", maxHeight: 160, overflowY: "auto" }}>
@@ -423,85 +598,141 @@ function KnowledgeManagement() {
         </div>
       )}
 
-      {/* 详情弹窗 */}
-      {showDetail && (
-        <div className="modal-overlay" onClick={() => setShowDetail(null)}>
-          <div className="modal" onClick={e => e.stopPropagation()}>
-            <div className="modal-header">
-              <h2>知识库详情</h2>
-              <button className="modal-close" onClick={() => setShowDetail(null)}>×</button>
-            </div>
-            <div className="modal-body">
-              <div className="kb-detail-header">
-                <div className="kb-detail-icon">{showDetail.source_type === "ai_summary" ? "🤖" : "📄"}</div>
-                <div className="kb-detail-info">
-                  <h2>{showDetail.title}</h2>
-                  <div className="kb-detail-meta">
-                    <span>类型：{sourceTypeCN[showDetail.source_type] || showDetail.source_type}</span>
-                    {showDetail.source_filename && <span>文件：{showDetail.source_filename}</span>}
-                    {showDetail.version && <span>版本：{showDetail.version}</span>}
-                    <span>时间：{showDetail.created_at ? new Date(showDetail.created_at).toLocaleString() : "-"}</span>
-                    {showDetail.project_name && <span>项目：{showDetail.project_name}</span>}
+      {/* 详情弹窗（完整四维度信息） */}
+      {showDetail && (() => {
+        const e = showDetail;
+        const kt = e.knowledge_type || "business";
+        const qualityLvl = getQualityLevel(e.quality_score || 0);
+        const structureCN = { text: "纯文本", table: "含表格", tagged: "已标记", api_spec: "API规范" };
+        return (
+          <div className="modal-overlay" onClick={() => setShowDetail(null)}>
+            <div className="modal" onClick={ev => ev.stopPropagation()}>
+              <div className="modal-header">
+                <h2>知识库详情</h2>
+                <button className="modal-close" onClick={() => setShowDetail(null)}>×</button>
+              </div>
+              <div className="modal-body">
+                <div className="kb-detail-header">
+                  <div className={"kb-detail-icon bg-" + kt}>{knowledgeTypeIcon[kt] || "📄"}</div>
+                  <div className="kb-detail-info">
+                    <h2>{e.title}</h2>
+                    <div className="kb-detail-meta">
+                      <span>维度：<strong>{knowledgeTypeCN[kt] || kt}</strong></span>
+                      {e.business_scope && <span>子系统：{e.business_scope}</span>}
+                      <span>来源：{sourceTypeCN[e.source_type] || e.source_type}</span>
+                      {e.source_filename && <span>文件：{e.source_filename}</span>}
+                      {e.source_url && <span>🔗 <a href={e.source_url} target="_blank" rel="noopener">来源链接</a></span>}
+                      {e.version && <span>版本：{e.version}</span>}
+                    </div>
+                  </div>
+                </div>
+
+                {/* 质量仪表盘 */}
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12, marginBottom: 18, padding: 14, background: "var(--gray-50)", borderRadius: "var(--radius-lg)" }}>
+                  <div style={{ textAlign: "center" }}>
+                    <div style={{ fontSize: 11, color: "var(--gray-400)", marginBottom: 4 }}>质量评分</div>
+                    <div style={{ fontSize: 28, fontWeight: 700, color: qualityLvl === "high" ? "#059669" : qualityLvl === "medium" ? "#D97706" : "#DC2626" }}>
+                      {e.quality_score || 0}
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--gray-400)" }}>{getQualityLabel(e.quality_score || 0)}</div>
+                  </div>
+                  <div style={{ textAlign: "center" }}>
+                    <div style={{ fontSize: 11, color: "var(--gray-400)", marginBottom: 4 }}>结构化程度</div>
+                    <div style={{ fontSize: 16, fontWeight: 600, color: "var(--gray-700)", marginTop: 4 }}>{structureCN[e.structure_level] || e.structure_level || "纯文本"}</div>
+                    <div style={{ fontSize: 11, color: "var(--gray-400)" }}>完整度 {e.completeness || 0}%</div>
+                  </div>
+                  <div style={{ textAlign: "center" }}>
+                    <div style={{ fontSize: 11, color: "var(--gray-400)", marginBottom: 4 }}>RAG 状态</div>
+                    <div style={{ marginTop: 4 }}>
+                      {e.vector_ready ? <span className="kb-rag-status ready">✅ 已向量化</span> : <span className="kb-rag-status pending">⏳ 未处理</span>}
+                      {e.is_deprecated ? <span className="kb-rag-status deprecated" style={{ display: "block", marginTop: 4 }}>⚠️ 已过时</span> : null}
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--gray-400)", marginTop: 4 }}>{e.chunk_count || 0} 个切片</div>
+                  </div>
+                </div>
+
+                {e.summary && (
+                  <div className="kb-detail-content">
+                    <h3>📝 AI 总结</h3>
+                    <div style={{ whiteSpace: "pre-wrap" }}>{e.summary}</div>
+                  </div>
+                )}
+
+                {e.key_points && (() => {
+                  try {
+                    const kps = JSON.parse(e.key_points);
+                    if (kps.length > 0) return (
+                      <div className="kb-detail-content">
+                        <h3>🔑 关键业务规则</h3>
+                        <ul>{kps.map((kp, i) => <li key={i}>{kp}</li>)}</ul>
+                      </div>
+                    );
+                  } catch (ex) { }
+                  return null;
+                })()}
+
+                {e.extracted_modules && (() => {
+                  try {
+                    const mods = JSON.parse(e.extracted_modules);
+                    if (mods.length > 0) return (
+                      <div className="kb-detail-content">
+                        <h3>🔍 识别到的功能模块</h3>
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                          {mods.map((m, i) => <span key={i} className="badge" style={{ background: "var(--primary-light)", color: "var(--primary)", fontSize: 12, padding: "3px 10px" }}>{m}</span>)}
+                        </div>
+                      </div>
+                    );
+                  } catch (ex) { }
+                  return null;
+                })()}
+
+                {e.extracted_tables && (() => {
+                  try {
+                    const tbls = JSON.parse(e.extracted_tables);
+                    if (tbls.length > 0) return (
+                      <div className="kb-detail-content">
+                        <h3>📊 提取的表格数据 ({tbls.length} 个)</h3>
+                        {tbls.map((t, ti) => (
+                          <div key={ti} style={{ marginBottom: 8, fontSize: 11 }}>
+                            <div style={{ fontWeight: 600, marginBottom: 2 }}>表格 {ti + 1}</div>
+                            {t.map((row, ri) => <div key={ri} style={{ color: "var(--gray-500)" }}>{row}</div>)}
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  } catch (ex) { }
+                  return null;
+                })()}
+
+                <div className="kb-detail-content">
+                  <h3>📄 原始内容</h3>
+                  <div style={{ whiteSpace: "pre-wrap", maxHeight: 300, overflowY: "auto", background: "var(--gray-50)", padding: 12, borderRadius: 4, fontSize: 12 }}>
+                    {e.raw_content ? e.raw_content.substring(0, 3000) + (e.raw_content.length > 3000 ? "\n\n... 内容过长，已截断" : "") : "无"}
                   </div>
                 </div>
               </div>
-              {showDetail.summary && (
-                <div className="kb-detail-content">
-                  <h3>📝 AI 总结</h3>
-                  <div style={{ whiteSpace: "pre-wrap" }}>{showDetail.summary}</div>
-                </div>
-              )}
-              {showDetail.extracted_modules && (() => {
-                try {
-                  const mods = JSON.parse(showDetail.extracted_modules);
-                  if (mods.length > 0) return (
-                    <div className="kb-detail-content">
-                      <h3>🔍 识别到的功能模块</h3>
-                      <ul>{mods.map((m, i) => <li key={i}>{m}</li>)}</ul>
-                    </div>
-                  );
-                } catch (e) { }
-                return null;
-              })()}
-              <div className="kb-detail-content">
-                <h3>📄 原始内容</h3>
-                <div style={{ whiteSpace: "pre-wrap", maxHeight: 300, overflowY: "auto", background: "var(--gray-50)", padding: 12, borderRadius: 4, fontSize: 12 }}>
-                  {showDetail.raw_content ? showDetail.raw_content.substring(0, 3000) + (showDetail.raw_content.length > 3000 ? "\n\n... 内容过长，已截断" : "") : "无"}
-                </div>
+              <div className="modal-footer">
+                <button className="btn btn-danger btn-sm" onClick={() => deleteEntry(e.id, e.title)}>删除</button>
+                <span className="spacer"></span>
+                <span style={{ fontSize: 11, color: "var(--gray-400)", alignSelf: "center" }}>
+                  创建于 {e.created_at ? new Date(e.created_at).toLocaleString() : "-"} · 更新于 {e.updated_at ? new Date(e.updated_at).toLocaleString() : "-"}
+                </span>
+                <button className="btn btn-outline" onClick={() => setShowDetail(null)}>关闭</button>
               </div>
             </div>
-            <div className="modal-footer">
-              <button className="btn btn-danger btn-sm" onClick={() => deleteEntry(showDetail.id, showDetail.title)}>删除</button>
-              <span className="spacer"></span>
-              <button className="btn btn-outline" onClick={() => setShowDetail(null)}>关闭</button>
-            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </>
   );
 }
 
-// ======================== 用例管理 ========================
-function CaseManagement() {
-  const [tab, setTab] = useState("points"); // points | cases
-  return (
-    <>
-      <div className="tabs-level1">
-        <button className={tab === "points" ? "active" : ""} onClick={() => setTab("points")}>测试点列表</button>
-        <button className={tab === "cases" ? "active" : ""} onClick={() => setTab("cases")}>用例列表</button>
-      </div>
-      <div className="main">
-        {tab === "points" ? <TestPointList /> : <TestCaseList />}
-      </div>
-    </>
-  );
-}
+
 
 // ======================== 测试点列表（树形） ========================
-function TestPointList() {
+function TestPointList({ defaultProjectId, defaultProjectName, onBackToOverview }) {
   const [projects, setProjects] = useState([]);
-  const [selectedProject, setSelectedProject] = useState("");
+  const [selectedProject, setSelectedProject] = useState(defaultProjectId ? String(defaultProjectId) : "");
   const [treeData, setTreeData] = useState([]);
   const [loading, setLoading] = useState(false);
   const [expanded, setExpanded] = useState({});
@@ -511,6 +742,13 @@ function TestPointList() {
   const [form, setForm] = useState({ name: "", description: "", priority: "P2" });
 
   useEffect(() => { api.get("/projects").then(setProjects); }, []);
+
+  // 当 defaultProjectId 变化时自动选中
+  useEffect(() => {
+    if (defaultProjectId) {
+      setSelectedProject(String(defaultProjectId));
+    }
+  }, [defaultProjectId]);
 
   const loadTree = useCallback((pid) => {
     if (!pid) { setTreeData([]); return; }
@@ -574,9 +812,10 @@ function TestPointList() {
             ) : <span style={{ marginRight: 12 }}></span>}
             <strong>{node.name}</strong>
           </td>
-          <td>{node.description}</td>
+          <td style={{ maxWidth: 120, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={node.description}>{node.description || "-"}</td>
           <td><span className={"badge badge-" + node.priority.toLowerCase()}>{node.priority}</span></td>
           <td>{node.test_case_count}</td>
+          <td style={{ maxWidth: 180, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 11, color: "var(--gray-500)" }} title={node.prd_modules || ""}>{node.prd_modules || "-"}</td>
           <td>
             <div className="actions">
               <button className="btn-link" onClick={() => openEdit(node)}>编辑</button>
@@ -602,11 +841,24 @@ function TestPointList() {
   return (
     <>
       <div className="toolbar">
+        {onBackToOverview && (
+          <button className="btn btn-outline btn-sm" onClick={onBackToOverview} title="返回项目概览">← 返回</button>
+        )}
+        {defaultProjectName && <span style={{ fontWeight: 600, fontSize: 13, color: "var(--primary)" }}>📁 {defaultProjectName}</span>}
         <select value={selectedProject} onChange={e => setSelectedProject(e.target.value)}>
           <option value="">-- 选择项目 --</option>
           {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
         </select>
         <button className="btn btn-primary btn-sm" onClick={() => openCreate(null)} disabled={!selectedProject}>+ 添加测试点</button>
+        {treeData.length > 0 && <>
+          <button className="btn btn-outline btn-sm" onClick={() => {
+            const exp = {};
+            const walk = (nodes) => { nodes.forEach(n => { exp[n.id] = true; if (n.children) walk(n.children); }); };
+            walk(treeData);
+            setExpanded(exp);
+          }}>📂 全部展开</button>
+          <button className="btn btn-outline btn-sm" onClick={() => setExpanded({})}>📁 全部收起</button>
+        </>}
         <span className="spacer"></span>
         {treeData.length > 0 && <span style={{ fontSize: 12, color: "var(--gray-500)" }}>共 {countNodes(treeData)} 个测试点</span>}
       </div>
@@ -617,20 +869,21 @@ function TestPointList() {
             <table>
               <thead>
                 <tr>
-                  <th style={{ width: "35%" }}>测试点名称</th>
-                  <th style={{ width: "30%" }}>描述</th>
+                  <th style={{ width: "25%" }}>测试点名称</th>
+                  <th style={{ width: "15%" }}>描述</th>
                   <th style={{ width: "8%" }}>优先级</th>
-                  <th style={{ width: "7%" }}>用例数</th>
+                  <th style={{ width: "6%" }}>用例数</th>
+                  <th style={{ width: "26%" }}>关联PRD</th>
                   <th style={{ width: "20%" }}>操作</th>
                 </tr>
               </thead>
               <tbody>
                 {loading ? (
-                  <tr><td colSpan="5"><div className="loading"><div className="spinner"></div></div></td></tr>
+                  <tr><td colSpan="6"><div className="loading"><div className="spinner"></div></div></td></tr>
                 ) : !selectedProject ? (
-                  <tr><td colSpan="5"><div className="empty">请先选择一个项目</div></td></tr>
+                  <tr><td colSpan="6"><div className="empty">请先选择一个项目</div></td></tr>
                 ) : treeData.length === 0 ? (
-                  <tr><td colSpan="5"><div className="empty">暂无测试点，点击"添加测试点"创建</div></td></tr>
+                  <tr><td colSpan="6"><div className="empty">暂无测试点，点击"添加测试点"创建</div></td></tr>
                 ) : renderTree(treeData)}
               </tbody>
             </table>
@@ -676,10 +929,10 @@ function TestPointList() {
 }
 
 // ======================== 用例列表 ========================
-function TestCaseList() {
+function TestCaseList({ defaultProjectId, defaultProjectName, onBackToOverview }) {
   const [projects, setProjects] = useState([]);
   const [cases, setCases] = useState([]);
-  const [selectedProject, setSelectedProject] = useState("");
+  const [selectedProject, setSelectedProject] = useState(defaultProjectId ? String(defaultProjectId) : "");
   const [search, setSearch] = useState("");
   const [filterType, setFilterType] = useState("");
   const [filterPriority, setFilterPriority] = useState("");
@@ -695,6 +948,13 @@ function TestCaseList() {
   });
 
   useEffect(() => { api.get("/projects").then(setProjects); }, []);
+
+  // 当 defaultProjectId 变化时自动选中
+  useEffect(() => {
+    if (defaultProjectId) {
+      setSelectedProject(String(defaultProjectId));
+    }
+  }, [defaultProjectId]);
 
   const loadCases = useCallback(() => {
     let params = [];
@@ -776,6 +1036,10 @@ function TestCaseList() {
   return (
     <>
       <div className="toolbar">
+        {onBackToOverview && (
+          <button className="btn btn-outline btn-sm" onClick={onBackToOverview} title="返回项目概览">← 返回</button>
+        )}
+        {defaultProjectName && <span style={{ fontWeight: 600, fontSize: 13, color: "var(--primary)" }}>📁 {defaultProjectName}</span>}
         <select value={selectedProject} onChange={e => { setSelectedProject(e.target.value); setSelected(new Set()); }}>
           <option value="">全部项目</option>
           {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
@@ -802,20 +1066,21 @@ function TestCaseList() {
               <thead>
                 <tr>
                   <th style={{ width: 30 }}><input type="checkbox" checked={selected.size === cases.length && cases.length > 0} onChange={toggleAll} /></th>
-                  <th style={{ width: "18%" }}>用例名称</th>
-                  <th style={{ width: "8%" }}>所属模块</th>
-                  <th style={{ width: "8%" }}>标签</th>
-                  <th style={{ width: "10%" }}>前置条件</th>
-                  <th style={{ width: "16%" }}>步骤描述</th>
-                  <th style={{ width: "14%" }}>预期结果</th>
+                  <th style={{ width: "15%" }}>用例名称</th>
+                  <th style={{ width: "7%" }}>所属模块</th>
+                  <th style={{ width: "6%" }}>标签</th>
+                  <th style={{ width: "8%" }}>前置条件</th>
+                  <th style={{ width: "12%" }}>步骤描述</th>
+                  <th style={{ width: "10%" }}>预期结果</th>
                   <th style={{ width: "5%" }}>编辑模式</th>
-                  <th style={{ width: "8%" }}>备注</th>
+                  <th style={{ width: "6%" }}>备注</th>
                   <th style={{ width: "5%" }}>用例等级</th>
+                  <th style={{ width: "14%" }}>关联PRD</th>
                 </tr>
               </thead>
               <tbody>
                 {cases.length === 0 ? (
-                  <tr><td colSpan="10"><div className="empty">暂无用例数据</div></td></tr>
+                  <tr><td colSpan="11"><div className="empty">暂无用例数据</div></td></tr>
                 ) : cases.map(c => {
                   // 解析步骤描述
                   let stepsSummary = "-";
@@ -861,6 +1126,7 @@ function TestCaseList() {
                         {c.notes || "-"}
                       </td>
                       <td><span className={"badge badge-" + c.priority.toLowerCase()}>{c.priority}</span></td>
+                      <td style={{ maxWidth: 130, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 11, color: "var(--gray-500)" }} title={c.prd_modules || ""}>{c.prd_modules || "-"}</td>
                     </tr>
                   );
                 })}
@@ -1007,7 +1273,7 @@ function TestCaseList() {
 }
 
 // ======================== AI 生成 ========================
-function AIGenerate({ onSwitchToCases }) {
+function AIGenerate({ onSwitchToCases, onOpenAiChat }) {
   const [projects, setProjects] = useState([]);
   const [inputMode, setInputMode] = useState("file"); // file | text
   const [form, setForm] = useState({
@@ -1018,17 +1284,25 @@ function AIGenerate({ onSwitchToCases }) {
     files: [],
   });
   const [loading, setLoading] = useState(false);
+  const [progress, setProgress] = useState(null); // { stage, current, total, message, task_id }
   const [result, setResult] = useState(null);
   const [error, setError] = useState("");
   const [expanded, setExpanded] = useState({});
-
-  // AI 对话
-  const [chatMessages, setChatMessages] = useState([]);
-  const [chatInput, setChatInput] = useState("");
-  const [chatLoading, setChatLoading] = useState(false);
   const [selectedCaseIds, setSelectedCaseIds] = useState(new Set());
+  const abortRef = React.useRef(null);
+  const taskIdRef = React.useRef(null);
 
   useEffect(() => { api.get("/projects").then(setProjects); }, []);
+
+  // 清理：组件卸载时取消任务
+  useEffect(() => {
+    return () => {
+      if (taskIdRef.current) {
+        fetch(`/api/ai/cancel/${taskIdRef.current}`, { method: "POST" }).catch(() => {});
+      }
+      if (abortRef.current) abortRef.current.abort();
+    };
+  }, []);
 
   const toggleType = (t) => {
     setForm(prev => {
@@ -1039,14 +1313,24 @@ function AIGenerate({ onSwitchToCases }) {
     });
   };
 
+  const cancelGenerate = () => {
+    if (taskIdRef.current) {
+      fetch(`/api/ai/cancel/${taskIdRef.current}`, { method: "POST" }).catch(() => {});
+    }
+    if (abortRef.current) abortRef.current.abort();
+    setLoading(false);
+    setProgress(null);
+    setError("任务已取消");
+  };
+
   const generateFromText = async () => {
     if (!form.project_name.trim()) { setError("请输入项目名称"); return; }
     if (!form.prd_context.trim()) { setError("请输入需求文档内容"); return; }
     if (form.test_types.length === 0) { setError("请至少勾选一种测试类型"); return; }
     setError("");
     setLoading(true);
+    setProgress(null);
     setResult(null);
-    setChatMessages([]);
     try {
       const res = await api.post("/ai/generate", {
         project_name: form.project_name,
@@ -1059,31 +1343,116 @@ function AIGenerate({ onSwitchToCases }) {
       setError("生成失败：" + e.message);
     } finally {
       setLoading(false);
+      setProgress(null);
     }
   };
 
-  const generateFromFile = async () => {
+  const generateFromFile = () => {
     if (!form.project_name.trim()) { setError("请输入项目名称"); return; }
     if (form.files.length === 0) { setError("请选择需求文档文件"); return; }
     if (form.test_types.length === 0) { setError("请至少勾选一种测试类型"); return; }
     setError("");
     setLoading(true);
+    setProgress({ stage: "parsing", current: 0, total: 1, message: "正在上传文档...", task_id: null });
     setResult(null);
-    setChatMessages([]);
-    try {
-      const fd = new FormData();
-      form.files.forEach(f => fd.append("files", f));
-      fd.append("project_name", form.project_name);
-      fd.append("project_description", form.project_description);
-      fd.append("test_types", form.test_types.join(","));
-      const resp = await fetch("/api/ai/generate-from-doc", { method: "POST", body: fd });
-      const res = await resp.json();
-      if (!resp.ok) throw new Error(res.detail || "生成失败");
-      handleGenerateResult(res);
-    } catch (e) {
-      setError("生成失败：" + e.message);
-    } finally {
-      setLoading(false);
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    const fd = new FormData();
+    form.files.forEach(f => fd.append("files", f));
+    fd.append("project_name", form.project_name);
+    fd.append("project_description", form.project_description);
+    fd.append("test_types", form.test_types.join(","));
+
+    fetch("/api/ai/generate-from-doc-stream", {
+      method: "POST",
+      body: fd,
+      signal: controller.signal,
+    }).then(async (resp) => {
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({ detail: "请求失败" }));
+        throw new Error(err.detail || `HTTP ${resp.status}`);
+      }
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
+
+        let currentEvent = "";
+        for (const line of lines) {
+          if (line.startsWith("event: ")) {
+            currentEvent = line.slice(7).trim();
+          } else if (line.startsWith("data: ") && currentEvent) {
+            try {
+              const data = JSON.parse(line.slice(6));
+              handleSSEEvent(currentEvent, data);
+            } catch (e) {
+              console.warn("SSE parse error:", e);
+            }
+            currentEvent = "";
+          }
+        }
+      }
+    }).catch((e) => {
+      if (e.name === "AbortError") {
+        // 用户取消，不报错
+      } else {
+        setError("生成失败：" + e.message);
+        setLoading(false);
+        setProgress(null);
+      }
+    });
+  };
+
+  const handleSSEEvent = (event, data) => {
+    switch (event) {
+      case "status":
+        if (data.task_id) taskIdRef.current = data.task_id;
+        setProgress(prev => ({
+          ...prev,
+          stage: data.stage,
+          message: data.message,
+          task_id: data.task_id || prev?.task_id,
+        }));
+        break;
+
+      case "progress":
+        if (data.task_id) taskIdRef.current = data.task_id;
+        setProgress({
+          stage: data.stage,
+          current: data.current,
+          total: data.total,
+          message: data.message,
+          task_id: data.task_id,
+        });
+        break;
+
+      case "done":
+        setLoading(false);
+        setProgress(null);
+        handleGenerateResult(data);
+        break;
+
+      case "error":
+        setError(data.message);
+        setLoading(false);
+        setProgress(null);
+        break;
+
+      case "cancelled":
+        setLoading(false);
+        setProgress(null);
+        setError("任务已取消");
+        break;
     }
   };
 
@@ -1095,44 +1464,6 @@ function AIGenerate({ onSwitchToCases }) {
     setExpanded(exp);
     setSelectedCaseIds(new Set());
     api.get("/projects").then(setProjects);
-    setChatMessages([{ role: "system", content: "用例已生成完毕。你可以通过下方对话框对生成的测试点或用例进行修改，如：'把所有用例优先级改为P1'、'删除第3条用例'、'新增用例「XXX」'、'帮我分析用例分布'等。" }]);
-  };
-
-  // AI 对话
-  const sendChat = async () => {
-    if (!chatInput.trim() || !result) return;
-    const msg = chatInput.trim();
-    setChatInput("");
-    setChatMessages(prev => [...prev, { role: "user", content: msg }]);
-    setChatLoading(true);
-    try {
-      const res = await api.post("/ai/chat", {
-        project_id: result.project_id,
-        context: "",
-        message: msg,
-        target_ids: [...selectedCaseIds],
-        target_type: "case",
-      });
-      setChatMessages(prev => [...prev, { role: "assistant", content: res.reply, actions: res.actions }]);
-      // 刷新结果数据
-      if (res.actions && res.actions.length > 0) {
-        refreshResult(result.project_id);
-      }
-    } catch (e) {
-      setChatMessages(prev => [...prev, { role: "assistant", content: "对话失败：" + e.message }]);
-    } finally {
-      setChatLoading(false);
-    }
-  };
-
-  const refreshResult = async (projectId) => {
-    try {
-      const [points, cases] = await Promise.all([
-        api.get(`/test-points?project_id=${projectId}&tree=true`),
-        api.get(`/cases?project_id=${projectId}`),
-      ]);
-      setResult(prev => ({ ...prev, points, cases }));
-    } catch (e) { }
   };
 
   const toggleSelectCase = (id) => {
@@ -1266,13 +1597,50 @@ function AIGenerate({ onSwitchToCases }) {
               </div>
               <div className="full" style={{ textAlign: "right" }}>
                 <button className="btn btn-primary" onClick={inputMode === "file" ? generateFromFile : generateFromText} disabled={loading}>
-                  {loading ? "⏳ 解析中..." : "🚀 开始生成"}
+                  {loading ? "⏳ 生成中..." : "🚀 开始生成"}
                 </button>
               </div>
             </div>
 
             {error && <div style={{ marginTop: 12, padding: 10, background: "var(--danger-bg)", color: "var(--danger)", borderRadius: 2, fontSize: 13 }}>{error}</div>}
-            {loading && <div className="loading"><div className="spinner"></div><p style={{ marginTop: 8, fontSize: 13, color: "var(--gray-500)" }}>正在解析文档，拆分测试点并生成用例...完成后将自动汇总到知识库</p></div>}
+            {loading && progress && (
+              <div className="progress-container">
+                <div className="progress-header">
+                  <div className="progress-stage">
+                    <span className={"stage-icon " + (progress.stage === "parsing" ? "active" : (progress.stage === "generating" || progress.stage === "saving" ? "done" : "waiting"))}>
+                      {progress.stage === "parsing" ? "🔍" : "📄"}
+                    </span>
+                    <span>文档解析</span>
+                    <span style={{ color: "var(--gray-300)", margin: "0 4px" }}>→</span>
+                    <span className={"stage-icon " + (progress.stage === "generating" ? "active" : (progress.stage === "saving" ? "done" : "waiting"))}>
+                      {progress.stage === "generating" ? "🤖" : progress.stage === "saving" ? "🤖" : "○"}
+                    </span>
+                    <span>AI 生成用例</span>
+                    <span style={{ color: "var(--gray-300)", margin: "0 4px" }}>→</span>
+                    <span className={"stage-icon " + (progress.stage === "saving" ? "active" : "waiting")}>
+                      {progress.stage === "saving" ? "💾" : "○"}
+                    </span>
+                    <span>保存入库</span>
+                  </div>
+                </div>
+                <div className="progress-message">{progress.message}</div>
+                <div className="progress-bar-track">
+                  <div
+                    className={"progress-bar-fill" + (progress.stage === "generating" && progress.total > 0 ? "" : " indeterminate")}
+                    style={{ width: (progress.stage === "generating" && progress.total > 0) ? ((progress.current / progress.total) * 100) + "%" : undefined }}
+                  />
+                </div>
+                <div className="progress-stats">
+                  <span>
+                    {progress.stage === "generating" && progress.total > 0
+                      ? <span className="percent">{Math.round(progress.current / progress.total * 100)}%</span>
+                      : <span>准备中...</span>}
+                  </span>
+                  <button className="cancel-btn" onClick={cancelGenerate}>✕ 取消</button>
+                </div>
+              </div>
+            )}
+            {loading && !progress && <div className="loading"><div className="spinner"></div><p style={{ marginTop: 8, fontSize: 13, color: "var(--gray-500)" }}>正在生成...</p></div>}
           </div>
         </div>
 
@@ -1289,6 +1657,26 @@ function AIGenerate({ onSwitchToCases }) {
               </div>
             </div>
 
+            {/* 反查：未覆盖的PRD模块 */}
+            {result.uncovered_modules && result.uncovered_modules.length > 0 && (
+              <div className="panel" style={{ borderLeft: "3px solid var(--warning)" }}>
+                <div className="panel-header" style={{ background: "var(--warning-bg, #fff8e1)" }}>
+                  <h3>⚠️ 未生成用例的功能模块 ({result.uncovered_modules.length})</h3>
+                  <span style={{ fontSize: 11, color: "var(--gray-500)" }}>以下PRD中的功能模块尚未被测试点或用例覆盖</span>
+                </div>
+                <div className="panel-body">
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {result.uncovered_modules.map((mod, i) => (
+                      <span key={i} className="badge" style={{ background: "#fff3cd", color: "#856404", border: "1px solid #ffc107", fontSize: 12, padding: "4px 10px" }}>{mod}</span>
+                    ))}
+                  </div>
+                  <div style={{ marginTop: 10, fontSize: 12, color: "var(--gray-500)" }}>
+                    建议：可通过 AI 悬浮助手补充这些模块的测试用例，或手动创建测试点和用例。
+                  </div>
+                </div>
+              </div>
+            )}
+
             {/* 测试点树形结构 */}
             <div className="panel">
               <div className="panel-header">
@@ -1303,7 +1691,7 @@ function AIGenerate({ onSwitchToCases }) {
             <div className="panel">
               <div className="panel-header">
                 <h3>📝 生成的用例 ({result.cases.length})</h3>
-                <span style={{ fontSize: 11, color: "var(--gray-400)" }}>勾选用例后可通过下方 AI 对话进行修改</span>
+                <span style={{ fontSize: 11, color: "var(--gray-400)" }}>勾选用例后可通过右侧悬浮 AI 助手进行修改</span>
               </div>
               <div className="panel-body no-padding">
                 <div className="table-wrapper">
@@ -1339,52 +1727,339 @@ function AIGenerate({ onSwitchToCases }) {
                 </div>
               </div>
             </div>
-
-            {/* AI 对话面板 */}
-            <div className="panel">
-              <div className="panel-header">
-                <h3>💬 AI 对话修改</h3>
-                <span style={{ fontSize: 11, color: "var(--gray-400)" }}>
-                  {selectedCaseIds.size > 0 ? `已选中 ${selectedCaseIds.size} 条用例` : "未选中用例（将操作全部）"}
-                </span>
-              </div>
-              <div className="panel-body" style={{ maxHeight: 300, overflowY: "auto" }}>
-                {chatMessages.map((msg, i) => (
-                  <div key={i} style={{
-                    marginBottom: 10, padding: "8px 12px", borderRadius: 4, fontSize: 13,
-                    background: msg.role === "user" ? "var(--primary-bg)" : msg.role === "system" ? "var(--success-bg)" : "var(--gray-50)",
-                    borderLeft: msg.role === "user" ? "3px solid var(--primary)" : msg.role === "system" ? "3px solid var(--success)" : "3px solid var(--gray-300)",
-                  }}>
-                    <div style={{ fontSize: 11, color: "var(--gray-400)", marginBottom: 4 }}>
-                      {msg.role === "user" ? "👤 你" : msg.role === "system" ? "🤖 系统" : "🤖 AI 助手"}
-                    </div>
-                    <div style={{ whiteSpace: "pre-wrap", color: "var(--gray-800)" }}>{msg.content}</div>
-                    {msg.actions && msg.actions.length > 0 && (
-                      <div style={{ marginTop: 6, fontSize: 11, color: "var(--primary)" }}>
-                        ✅ 已执行 {msg.actions.length} 个操作
-                      </div>
-                    )}
-                  </div>
-                ))}
-                {chatLoading && <div style={{ textAlign: "center", padding: 8 }}><div className="spinner" style={{ width: 20, height: 20 }}></div></div>}
-              </div>
-              <div style={{ padding: "8px 16px", borderTop: "1px solid var(--gray-200)", display: "flex", gap: 8 }}>
-                <input
-                  style={{ flex: 1, padding: "6px 10px", border: "1px solid var(--gray-300)", borderRadius: 2, fontSize: 13, fontFamily: "var(--font)", outline: "none" }}
-                  placeholder="输入修改指令，如：把所有用例优先级改为P1..."
-                  value={chatInput}
-                  onChange={e => setChatInput(e.target.value)}
-                  onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); } }}
-                />
-                <button className="btn btn-primary btn-sm" onClick={sendChat} disabled={chatLoading || !chatInput.trim()}>发送</button>
-              </div>
-              <div style={{ padding: "4px 16px 8px", fontSize: 11, color: "var(--gray-400)" }}>
-                支持指令：修改优先级/严重程度、批量删除、修改标题、新增用例/测试点、统计分析
-              </div>
-            </div>
           </>
         )}
       </div>
+    </>
+  );
+}
+
+// ======================== 全局 AI 悬浮按钮 + 弹窗 ========================
+function AIFloatingButton({ isOpen, onToggle, projectId, projectName, provider, onProviderChange, onRefresh }) {
+  const [messages, setMessages] = useState([]);
+  const [input, setInput] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [configOpen, setConfigOpen] = useState(false);
+  // 两个 provider 各自的 API 配置
+  const [cbConfig, setCbConfig] = useState({ api_key: "", api_base: "https://api.openai.com/v1", model: "gpt-4o" });
+  const [dsConfig, setDsConfig] = useState({ api_key: "", api_base: "https://api.deepseek.com", model: "deepseek-v4-flash" });
+  const [localProvider, setLocalProvider] = useState(provider);
+  // 模型下拉选项（内置默认值，接口加载后会覆盖）
+  const [modelOptions, setModelOptions] = useState({
+    deepseek: [
+      { value: "deepseek-v4-flash", label: "DeepSeek V4 Flash (快速通用)" },
+      { value: "deepseek-v4-pro", label: "DeepSeek V4 Pro (增强推理)" },
+      { value: "deepseek-chat", label: "DeepSeek V3 (通用对话，即将弃用)" },
+      { value: "deepseek-reasoner", label: "DeepSeek R1 (深度推理，即将弃用)" },
+    ],
+    codebuddy: [
+      { value: "gpt-4o", label: "GPT-4o (最新通用)" },
+      { value: "gpt-4o-mini", label: "GPT-4o-mini (轻量)" },
+      { value: "gpt-3.5-turbo", label: "GPT-3.5 Turbo (快速)" },
+    ],
+  });
+  const messagesEndRef = React.useRef(null);
+
+  // 加载模型列表
+  const loadModelOptions = () => {
+    api.get("/ai/models").then(data => {
+      const opts = { deepseek: [], codebuddy: [] };
+      if (data.models) {
+        if (data.models.deepseek) opts.deepseek = data.models.deepseek;
+        if (data.models.codebuddy) opts.codebuddy = data.models.codebuddy;
+      }
+      setModelOptions(opts);
+    }).catch(() => {});
+  };
+
+  // 加载配置
+  useEffect(() => {
+    api.get("/ai/config").then(cfg => {
+      if (cfg.codebuddy) setCbConfig({
+        api_key: cfg.codebuddy.api_key || "",
+        api_base: cfg.codebuddy.api_base || "https://api.openai.com/v1",
+        model: cfg.codebuddy.model || "gpt-4o",
+      });
+      if (cfg.deepseek) setDsConfig({
+        api_key: cfg.deepseek.api_key || "",
+        api_base: cfg.deepseek.api_base || "https://api.deepseek.com",
+        model: cfg.deepseek.model || "deepseek-v4-flash",
+      });
+    }).catch(() => {});
+    loadModelOptions();
+  }, [isOpen]);
+
+  useEffect(() => {
+    setLocalProvider(provider);
+  }, [provider]);
+
+  // 自动滚动
+  useEffect(() => {
+    if (messagesEndRef.current) {
+      try {
+        messagesEndRef.current.scrollIntoView({ behavior: "smooth" });
+      } catch (e) {}
+    }
+  }, [messages]);
+
+  // 初始消息
+  useEffect(() => {
+    if (isOpen && messages.length === 0) {
+      const modeName = localProvider === "deepseek" ? "DeepSeek" : "CodeBuddy";
+      setMessages([{
+        role: "assistant",
+        content: `你好！我是 AI 助手（${modeName}）。\n\n${projectName ? `当前项目：${projectName}\n` : ""}我可以帮你：\n• 📝 创建/修改/删除用例和测试点\n• 🔄 批量调整优先级、状态、严重程度\n• 📊 分析项目用例分布和覆盖情况\n• 💡 给出测试策略建议\n\n直接告诉我你想做什么吧！`,
+      }]);
+    }
+  }, [isOpen]);
+
+  const sendMessage = async () => {
+    const msg = input.trim();
+    if (!msg || loading) return;
+    setInput("");
+    setMessages(prev => [...prev, { role: "user", content: msg }]);
+    setLoading(true);
+
+    // 如果没有 projectId，尝试获取第一个项目
+    let pid = projectId;
+    if (!pid) {
+      try {
+        const projects = await api.get("/projects");
+        if (projects.length > 0) pid = projects[0].id;
+      } catch (e) {}
+    }
+
+    try {
+      const res = await api.post("/ai/chat", {
+        project_id: pid || 1,
+        context: "",
+        message: msg,
+        target_ids: [],
+        target_type: "case",
+        provider: localProvider,
+      });
+      setMessages(prev => [...prev, {
+        role: "assistant",
+        content: res.reply,
+        actions: res.actions,
+      }]);
+      if (res.actions && res.actions.length > 0) {
+        onRefresh();
+      }
+    } catch (e) {
+      setMessages(prev => [...prev, {
+        role: "assistant",
+        content: "抱歉，对话出错：" + (e.message || "未知错误") + "\n\n请检查后端服务是否正常运行。",
+      }]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const switchProvider = async (p) => {
+    setLocalProvider(p);
+    onProviderChange(p);
+    try {
+      await api.post("/ai/config", { provider: p });
+    } catch (e) {}
+    setMessages(prev => [...prev, {
+      role: "system",
+      content: `已切换至 ${p === "deepseek" ? "DeepSeek" : "CodeBuddy"} 模式`,
+    }]);
+  };
+
+  const saveProviderConfig = async () => {
+    try {
+      // 保存时自动 trim 前后空白
+      await api.post("/ai/config", {
+        provider: localProvider,
+        codebuddy: { api_key: cbConfig.api_key.trim(), api_base: cbConfig.api_base.trim(), model: cbConfig.model.trim() },
+        deepseek: { api_key: dsConfig.api_key.trim(), api_base: dsConfig.api_base.trim(), model: dsConfig.model.trim() },
+      });
+      setConfigOpen(false);
+      const pname = localProvider === "deepseek" ? "DeepSeek" : "CodeBuddy";
+      setMessages(prev => [...prev, { role: "system", content: `${pname} API 配置已保存` }]);
+    } catch (e) {
+      alert("保存失败：" + e.message);
+    }
+  };
+
+  // 格式化操作摘要
+  const formatActionSummary = (a) => {
+    const icons = {
+      update_case_priority: "🔺", update_case_severity: "⚠️", update_case_status: "📌",
+      update_case_title: "✏️", update_case_field: "✏️", delete_cases: "🗑️",
+      create_case: "➕", create_test_point: "📁", delete_test_points: "🗑️",
+      reorder_cases: "🔀", batch_update_cases: "📦", error: "❌",
+    };
+    const icon = icons[a.type] || "✅";
+    switch (a.type) {
+      case "update_case_priority": return `${icon} 已将 ${a.count} 条用例优先级改为 ${a.priority}`;
+      case "update_case_severity": return `${icon} 已将 ${a.count} 条用例严重程度改为 ${a.severity}`;
+      case "update_case_status": return `${icon} 已将 ${a.count} 条用例状态改为 ${a.status}`;
+      case "update_case_title": return `${icon} 已修改用例标题：「${a.old_title}」→「${a.new_title}」`;
+      case "update_case_field": return `${icon} 已修改 ${a.count} 条用例的「${a.field}」字段`;
+      case "delete_cases": return `${icon} 已删除 ${a.count} 条用例：${(a.deleted||[]).map(d=>d.title).join("、")}`;
+      case "create_case": return `${icon} 已新建用例：「${a.title}」(ID:${a.id})`;
+      case "create_test_point": return `${icon} 已新建测试点：「${a.name}」(ID:${a.id})`;
+      case "delete_test_points": return `${icon} 已删除 ${a.count} 个测试点`;
+      case "reorder_cases": return `${icon} 已调整 ${a.count} 条用例的排序`;
+      case "batch_update_cases": return `${icon} 已批量修改 ${a.count} 条用例`;
+      case "error": return `${icon} 操作失败：${a.error}`;
+      default: return `${icon} 已执行：${a.type}`;
+    }
+  };
+
+  return (
+    <>
+      {/* 悬浮按钮 */}
+      <div
+        className="ai-fab"
+        onClick={onToggle}
+        title={isOpen ? "关闭 AI 助手" : "打开 AI 助手"}
+      >
+        {isOpen ? (
+          <span style={{ fontSize: 20 }}>✕</span>
+        ) : (
+          <span style={{ fontSize: 24 }}>🤖</span>
+        )}
+      </div>
+
+      {/* 弹窗 */}
+      {isOpen && (
+        <div className="ai-chat-window">
+          <div className="ai-chat-header">
+            <div className="ai-chat-title">
+              <span>🤖 AI 助手</span>
+              <span className="ai-provider-badge" onClick={() => setConfigOpen(!configOpen)} title="切换 AI 模式">
+                {localProvider === "deepseek" ? "DS" : "CB"}
+              </span>
+            </div>
+            <div className="ai-chat-actions">
+              <button className="ai-chat-btn" onClick={() => setConfigOpen(!configOpen)} title="设置">⚙️</button>
+              <button className="ai-chat-btn" onClick={onToggle} title="关闭">✕</button>
+            </div>
+          </div>
+
+          {/* 配置面板 */}
+          {configOpen && (
+            <div className="ai-config-panel">
+              <div className="ai-config-title">AI 模式选择</div>
+              <div className="ai-config-options">
+                <label className={"ai-config-option" + (localProvider !== "deepseek" ? " active" : "")} onClick={() => switchProvider("codebuddy")}>
+                  <input type="radio" checked={localProvider !== "deepseek"} onChange={() => {}} />
+                  <div><strong>CodeBuddy</strong><br/><small>OpenAI 兼容 API</small></div>
+                </label>
+                <label className={"ai-config-option" + (localProvider === "deepseek" ? " active" : "")} onClick={() => switchProvider("deepseek")}>
+                  <input type="radio" checked={localProvider === "deepseek"} onChange={() => {}} />
+                  <div><strong>DeepSeek</strong><br/><small>OpenAI 兼容 API</small></div>
+                </label>
+              </div>
+
+              {/* 根据当前选中的 provider 显示对应配置 */}
+              {(() => {
+                const isDS = localProvider === "deepseek";
+                const config = isDS ? dsConfig : cbConfig;
+                const setConfig = isDS ? setDsConfig : setCbConfig;
+                const label = isDS ? "DeepSeek" : "CodeBuddy";
+                const hintUrl = isDS
+                  ? "获取 Key：https://platform.deepseek.com/api_keys"
+                  : "国内需使用代理地址或中转服务（如 https://your-proxy.com/v1）";
+
+                return (
+                  <div style={{ marginTop: 10 }}>
+                    <div className="ai-config-title">{label} API 配置</div>
+                    <div style={{ marginBottom: 6 }}>
+                      <small style={{ color: "var(--gray-500)" }}>API 地址</small>
+                      <input
+                        type="text"
+                        value={config.api_base}
+                        onChange={e => setConfig({ ...config, api_base: e.target.value })}
+                        placeholder="https://api.openai.com/v1"
+                        style={{ width: "100%", padding: "6px 10px", border: "1px solid var(--gray-300)", borderRadius: 4, fontSize: 12, marginTop: 2 }}
+                      />
+                    </div>
+                    <div style={{ marginBottom: 6 }}>
+                      <small style={{ color: "var(--gray-500)" }}>模型名称</small>
+                      <select
+                        value={config.model}
+                        onChange={e => { if (e.target.value === "__custom__") return; setConfig({ ...config, model: e.target.value }); }}
+                        style={{ width: "100%", padding: "6px 10px", border: "1px solid var(--gray-300)", borderRadius: 4, fontSize: 12, marginTop: 2, background: "#fff" }}
+                      >
+                        {(modelOptions[localProvider] || []).map(m => (
+                          <option key={m.value} value={m.value}>{m.label}</option>
+                        ))}
+                        <option value="__custom__">📝 自定义模型...</option>
+                      </select>
+                      {config.model === "__custom__" && (
+                        <input
+                          type="text"
+                          value=""
+                          placeholder="输入自定义模型名称，如 claude-3-opus"
+                          onChange={e => setConfig({ ...config, model: e.target.value })}
+                          style={{ width: "100%", padding: "6px 10px", border: "1px solid var(--gray-300)", borderRadius: 4, fontSize: 12, marginTop: 4 }}
+                          autoFocus
+                        />
+                      )}
+                    </div>
+                    <div style={{ marginBottom: 8 }}>
+                      <small style={{ color: "var(--gray-500)" }}>API Key</small>
+                      <div style={{ display: "flex", gap: 6, marginTop: 2 }}>
+                        <input
+                          type="password"
+                          value={config.api_key}
+                          onChange={e => setConfig({ ...config, api_key: e.target.value })}
+                          placeholder="sk-..."
+                          style={{ flex: 1, padding: "6px 10px", border: "1px solid var(--gray-300)", borderRadius: 4, fontSize: 12 }}
+                        />
+                        <button className="btn btn-primary btn-xs" onClick={saveProviderConfig}>保存</button>
+                      </div>
+                    </div>
+                    <div className="form-hint">{hintUrl}</div>
+                  </div>
+                );
+              })()}
+            </div>
+          )}
+
+          {/* 消息列表 */}
+          <div className="ai-chat-messages">
+            {messages.map((msg, i) => (
+              <div key={i} className={"ai-chat-msg ai-chat-msg-" + msg.role}>
+                <div className="ai-chat-msg-content">{msg.content}</div>
+                {msg.actions && msg.actions.length > 0 && (
+                  <div className="ai-chat-msg-actions">
+                    {msg.actions.map((a, j) => {
+                      const summary = formatActionSummary(a);
+                      return <div key={j} style={a.type === "error" ? {color: "#ef4444"} : {}}>{summary}</div>;
+                    })}
+                  </div>
+                )}
+              </div>
+            ))}
+            {loading && (
+              <div className="ai-chat-msg ai-chat-msg-assistant">
+                <div className="ai-chat-typing"><span></span><span></span><span></span></div>
+              </div>
+            )}
+            <div ref={messagesEndRef} />
+          </div>
+
+          {/* 输入区域 */}
+          <div className="ai-chat-input">
+            <input
+              value={input}
+              onChange={e => setInput(e.target.value)}
+              onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendMessage(); } }}
+              placeholder={projectName ? `关于「${projectName}」你想问什么？` : "输入你的问题..."}
+              disabled={loading}
+            />
+            <button className="btn btn-primary btn-sm" onClick={sendMessage} disabled={loading || !input.trim()}>
+              {loading ? "⏳" : "➤"}
+            </button>
+          </div>
+        </div>
+      )}
     </>
   );
 }

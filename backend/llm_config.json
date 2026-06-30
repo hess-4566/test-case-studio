@@ -1,0 +1,16 @@
+{
+  "provider": "deepseek",
+  "comment": "可选值: codebuddy | deepseek。两者都通过 OpenAI 兼容 API 调用，各自独立配置。",
+  "codebuddy": {
+    "api_key": "ck_fqnjpfv0p7uo.F42YB3fqnYCOIxNyBpOfJr36ZZzdQY9AgI-ZFdCFLxM",
+    "api_base": " https://your-proxy.com/v1",
+    "model": "gpt-4o",
+    "comment": "CodeBuddy 通道：填入你的 OpenAI 兼容 API 地址和 Key（国内需用代理/中转地址）"
+  },
+  "deepseek": {
+    "api_key": "sk-b3dc9df6f0444ac3adb2acadcee9e3b3",
+    "api_base": "https://api.deepseek.com",
+    "model": "deepseek-v4-flash",
+    "comment": "DeepSeek 通道：获取 Key → https://platform.deepseek.com/api_keys"
+  }
+}

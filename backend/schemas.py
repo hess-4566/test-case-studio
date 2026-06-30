@@ -40,6 +40,34 @@ class ProjectOut(BaseModel):
     updated_at: Optional[datetime] = None
     test_case_count: int = 0
     test_point_count: int = 0
+    # 汇总统计
+    root_point_count: int = 0        # 根级测试点数
+    leaf_point_count: int = 0        # 叶子测试点数
+    by_priority: dict = {}           # {P0: n, P1: n, P2: n, P3: n}
+    by_status: dict = {}             # {draft: n, active: n, deprecated: n}
+    by_type: dict = {}               # {functional: n, performance: n, ...}
+    completed_rate: float = 0.0      # 用例完成率（非草稿/废弃的占比）
+
+    model_config = {"from_attributes": True}
+
+# 项目概览汇总（用于用例管理中的项目概览列表）
+class ProjectSummary(BaseModel):
+    id: int
+    name: str
+    description: str
+    version: str = ""
+    owner: str = ""
+    status: str = ""
+    test_case_count: int = 0
+    test_point_count: int = 0
+    root_point_count: int = 0
+    leaf_point_count: int = 0
+    by_priority: dict = {}
+    by_status: dict = {}
+    by_type: dict = {}
+    completed_rate: float = 0.0
+    created_at: datetime
+    updated_at: Optional[datetime] = None
 
     model_config = {"from_attributes": True}
 
@@ -79,6 +107,7 @@ class TestPointOut(BaseModel):
     project_name: str = ""
     test_case_count: int = 0
     children: List["TestPointOut"] = []
+    prd_modules: str = ""  # 关联的PRD功能模块
 
     model_config = {"from_attributes": True}
 
@@ -144,6 +173,7 @@ class TestCaseOut(BaseModel):
     updated_at: datetime
     project_name: str = ""
     test_point_name: str = ""
+    prd_modules: str = ""  # 关联的PRD功能模块
 
     model_config = {"from_attributes": True}
 
@@ -160,6 +190,7 @@ class AIGenerateResponse(BaseModel):
     project_id: int
     points: List[TestPointOut] = []
     cases: List[TestCaseOut] = []
+    uncovered_modules: List[str] = []  # PRD中未生成用例的功能模块
 
 
 # ---------- Test Run ----------
@@ -190,14 +221,31 @@ class StatsOut(BaseModel):
 
 # ---------- Knowledge Base ----------
 class KnowledgeBaseCreate(BaseModel):
+    """知识库创建 —— 支持四维度分类"""
     project_id: Optional[int] = None
     title: str = Field(..., max_length=200)
+    # 四维度分类
+    knowledge_type: str = "business"  # business/technical/test_asset/quality_feedback
+    business_scope: str = ""          # 业务范围/所属子系统
+    # 来源信息
     source_type: str = "upload"
     source_filename: str = ""
+    source_url: str = ""              # 来源链接（Swagger/需求文档等）
+    # 内容存储
     raw_content: str = ""
     summary: str = ""
     extracted_modules: str = "[]"
     extracted_tables: str = "[]"
+    key_points: str = "[]"            # JSON: 关键业务规则/约束条件
+    # RAG 检索增强
+    chunk_count: int = 0
+    vector_ready: int = 0             # 0=未向量化, 1=已向量化
+    # 质量评估
+    quality_score: int = 0            # 知识质量评分 (0-100)
+    structure_level: str = "text"     # text/table/tagged/api_spec
+    completeness: int = 0             # 内容完整度 (0-100)
+    is_deprecated: int = 0            # 0=有效, 1=已过时
+    # 关联统计
     case_count: int = 0
     point_count: int = 0
     version: str = ""
@@ -205,10 +253,22 @@ class KnowledgeBaseCreate(BaseModel):
 
 
 class KnowledgeBaseUpdate(BaseModel):
+    """知识库更新 —— 支持四维度字段修改"""
     title: Optional[str] = None
+    knowledge_type: Optional[str] = None
+    business_scope: Optional[str] = None
+    source_url: Optional[str] = None
     summary: Optional[str] = None
+    raw_content: Optional[str] = None
     extracted_modules: Optional[str] = None
     extracted_tables: Optional[str] = None
+    key_points: Optional[str] = None
+    chunk_count: Optional[int] = None
+    vector_ready: Optional[int] = None
+    quality_score: Optional[int] = None
+    structure_level: Optional[str] = None
+    completeness: Optional[int] = None
+    is_deprecated: Optional[int] = None
     case_count: Optional[int] = None
     point_count: Optional[int] = None
     version: Optional[str] = None
@@ -216,19 +276,37 @@ class KnowledgeBaseUpdate(BaseModel):
 
 
 class KnowledgeBaseOut(BaseModel):
+    """知识库输出 —— 完整四维度信息"""
     id: int
     project_id: Optional[int] = None
     title: str
+    # 四维度分类
+    knowledge_type: str
+    business_scope: str
+    # 来源信息
     source_type: str
     source_filename: str
+    source_url: str
+    # 内容存储
     raw_content: str
     summary: str
     extracted_modules: str
     extracted_tables: str
+    key_points: str
+    # RAG 检索增强
+    chunk_count: int
+    vector_ready: int
+    # 质量评估
+    quality_score: int
+    structure_level: str
+    completeness: int
+    is_deprecated: int
+    # 关联统计
     case_count: int
     point_count: int
     version: str
     tags: str
+    # 时间戳
     created_at: datetime
     updated_at: datetime
     project_name: str = ""
@@ -236,18 +314,32 @@ class KnowledgeBaseOut(BaseModel):
     model_config = {"from_attributes": True}
 
 
-# ---------- AI Chat (用例修改对话) ----------
+# ---------- 知识库质量统计 ----------
+class KnowledgeBaseStats(BaseModel):
+    """知识库仪表盘统计数据"""
+    total_entries: int = 0
+    by_type: dict = {}              # {business: n, technical: n, test_asset: n, quality_feedback: n}
+    vectorized_count: int = 0       # 已向量化数量
+    avg_quality_score: float = 0.0  # 平均质量评分
+    deprecated_count: int = 0       # 已过时数量
+    total_chunks: int = 0           # 总切片数
+    by_business_scope: dict = {}    # {子系统: n}
+
+
+# ---------- AI Chat (LLM 驱动的智能对话 + 操作执行) ----------
 class AIChatRequest(BaseModel):
     project_id: int
     context: str = ""  # 当前上下文：已有的测试点/用例概要
     message: str       # 用户对话消息
     target_ids: List[int] = Field(default=[], description="要修改的测试点或用例ID列表")
     target_type: str = "case"  # case / point
+    provider: str = ""  # 可选：强制指定 provider（codebuddy / deepseek）
 
 
 class AIChatResponse(BaseModel):
     reply: str
-    actions: List[dict] = []  # 建议的操作列表 [{type: "update_case", id: 1, changes: {}}, ...]
+    actions: List[dict] = []  # 已执行的操作列表 [{type: "update_case_priority", count: 5, ...}, ...]
+    provider: str = ""  # 当前使用的 provider
 
 
 # ---------- Export ----------
