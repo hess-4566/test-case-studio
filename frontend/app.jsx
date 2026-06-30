@@ -275,6 +275,8 @@ function App() {
   const [aiCount, setAiCount] = useState(8);
   const [aiGenerating, setAiGenerating] = useState(false);
   const [aiMode, setAiMode] = useState("");
+  const [aiProvider, setAiProvider] = useState(""); // 当前 AI 提供者：local/codebuddy/deepseek
+  const [showLocalFallback, setShowLocalFallback] = useState(null); // 回退到本地引擎确认弹窗
 
   const addToast = useCallback((message, type = "success") => {
     const id = Date.now();
@@ -306,7 +308,7 @@ function App() {
   }, []);
 
   const loadAiStatus = useCallback(async () => {
-    try { const s = await api.get("/ai/status"); setAiMode(s.mode); } catch {}
+    try { const s = await api.get("/ai/status"); setAiMode(s.mode); setAiProvider(s.current_provider || ""); } catch {}
   }, []);
 
   useEffect(() => { loadCases(); loadModules(); loadStats(); loadAiStatus(); }, [loadCases]);
@@ -358,20 +360,39 @@ function App() {
   };
 
   // AI 生成
-  const handleAIGenerate = async () => {
-    if (!aiModule.trim()) { addToast("请输入模块名称", "error"); return; }
+  const handleAIGenerate = async (forceLocal = false) => {
+    if (!aiModule.trim()) { addToast("请输入项目名称", "error"); return; }
     setAiGenerating(true);
+    const useLocal = forceLocal || aiProvider === "local";
     try {
       const result = await api.post("/ai/generate", {
-        module_name: aiModule,
-        module_description: aiDesc,
+        project_name: aiModule,
+        project_description: aiDesc,
         prd_context: aiPRD,
         test_types: aiTypes,
         count: aiCount,
+        use_local_engine: useLocal,
       });
       addToast(`AI 已生成 ${result.cases.length} 条用例！`);
       loadCases(); loadStats(); loadModules();
-    } catch (e) { addToast("AI 生成失败: " + e.message, "error"); }
+    } catch (e) {
+      const errMsg = e.message || String(e);
+      // 如果是 LLM 模式且失败，询问用户是否回退到本地引擎
+      if (!useLocal && aiProvider !== "local") {
+        setShowLocalFallback({
+          title: "AI 生成失败",
+          message: `LLM (${aiProvider}) 生成失败：${errMsg}`,
+          warn: "是否改用本地规则引擎重试？本地引擎基于规则模板生成，不需要 API Key。",
+          onConfirm: () => {
+            setShowLocalFallback(null);
+            handleAIGenerate(true); // 强制使用本地引擎
+          },
+          onCancel: () => setShowLocalFallback(null),
+        });
+      } else {
+        addToast("AI 生成失败: " + errMsg, "error");
+      }
+    }
     setAiGenerating(false);
   };
 
@@ -429,12 +450,29 @@ function App() {
   // 渲染：AI 面板
   // ============================================================
   const renderAIPanel = () => {
+    const modeLabel = aiProvider === "local" ? "本地规则引擎" : aiProvider === "codebuddy" ? "CodeBuddy (LLM)" : aiProvider === "deepseek" ? "DeepSeek (LLM)" : "选择 AI 模式";
     return React.createElement("div", { className: "ai-panel" },
       React.createElement("h3", null, "\u2728 AI 智能生成测试用例"),
-      React.createElement("p", null, `基于 test-master skill 规范自动生成高质量用例。当前模式：${aiMode === "local" ? "本地规则引擎" : aiMode === "openai" ? "OpenAI API" : "检测中..."}`),
+      React.createElement("p", null, `基于 test-master skill 规范自动生成高质量用例。当前模式：${modeLabel}`),
       React.createElement("div", { className: "ai-form" },
         React.createElement("div", { className: "form-group" },
-          React.createElement("label", null, "模块名称 *"),
+          React.createElement("label", null, "AI 生成模式 *"),
+          React.createElement("select", { value: aiProvider, onChange: e => setAiProvider(e.target.value) },
+            React.createElement("option", { value: "" }, "-- 请选择生成模式 --"),
+            React.createElement("option", { value: "local" }, "本地规则引擎（无需 API Key）"),
+            React.createElement("option", { value: "codebuddy" }, "CodeBuddy LLM（需配置 API Key）"),
+            React.createElement("option", { value: "deepseek" }, "DeepSeek LLM（需配置 API Key）")
+          ),
+          React.createElement("div", { style: { fontSize: 12, color: "var(--gray-500)", marginTop: 4 } },
+            aiProvider === "local"
+              ? "使用本地规则模板生成测试点和用例，无需联网或 API Key。"
+              : aiProvider
+                ? "使用 LLM AI 生成高质量测试点和用例。LLM 模式下不会自动回退到本地引擎。"
+                : "请先选择一种 AI 生成模式"
+          )
+        ),
+        React.createElement("div", { className: "form-group" },
+          React.createElement("label", null, "项目名称 *"),
           React.createElement("input", { value: aiModule, onChange: e => setAiModule(e.target.value), placeholder: "如：任务模板配置" })
         ),
         React.createElement("div", { className: "form-group" },
@@ -442,8 +480,8 @@ function App() {
           React.createElement("input", { type: "number", min: 1, max: 20, value: aiCount, onChange: e => setAiCount(parseInt(e.target.value) || 8) })
         ),
         React.createElement("div", { className: "form-group" },
-          React.createElement("label", null, "模块描述"),
-          React.createElement("input", { value: aiDesc, onChange: e => setAiDesc(e.target.value), placeholder: "简要描述模块功能" })
+          React.createElement("label", null, "项目描述"),
+          React.createElement("input", { value: aiDesc, onChange: e => setAiDesc(e.target.value), placeholder: "简要描述项目功能" })
         ),
         React.createElement("div", { className: "form-group" },
           React.createElement("label", null, "测试类型"),
@@ -464,11 +502,15 @@ function App() {
           React.createElement("textarea", { value: aiPRD, onChange: e => setAiPRD(e.target.value), placeholder: "粘贴 PRD 内容、功能描述、验收条件等..." })
         ),
         React.createElement("div", { className: "full", style: { display: "flex", gap: 12 } },
-          React.createElement("button", { className: "btn btn-primary", onClick: handleAIGenerate, disabled: aiGenerating },
+          React.createElement("button", {
+            className: "btn btn-primary",
+            onClick: () => handleAIGenerate(false),
+            disabled: aiGenerating || !aiProvider
+          },
             aiGenerating ? "\u23F3 生成中..." : "\u2728 生成用例"
           ),
           React.createElement("span", { style: { fontSize: 12, color: "var(--gray-500)", alignSelf: "center" } },
-            aiMode === "local" ? "提示：设置 OPENAI_API_KEY 环境变量可启用 LLM 增强生成" : ""
+            !aiProvider ? "请先选择 AI 生成模式" : aiProvider === "local" ? "本地引擎：基于规则模板生成" : `${aiProvider.toUpperCase()}：AI 智能生成（需配置 API Key）`
           )
         )
       )
@@ -665,6 +707,13 @@ function App() {
                          showConfirm.type === "module" ? handleDeleteModule(showConfirm.id) :
                          handleDelete(showConfirm.id),
       onCancel: () => setShowConfirm(null),
+    }),
+    showLocalFallback && React.createElement(ConfirmDialog, {
+      title: showLocalFallback.title,
+      message: showLocalFallback.message,
+      warn: showLocalFallback.warn,
+      onConfirm: showLocalFallback.onConfirm,
+      onCancel: showLocalFallback.onCancel,
     }),
     React.createElement(Toast, { toasts })
   );

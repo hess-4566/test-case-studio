@@ -184,6 +184,7 @@ class AIGenerateRequest(BaseModel):
     project_description: str = Field("", description="项目描述")
     prd_context: str = Field("", description="PRD/需求文档内容")
     test_types: List[str] = Field(default=["functional"], description="勾选的测试类型列表")
+    use_local_engine: bool = Field(default=False, description="是否允许使用本地规则引擎（当LLM不可用时回退）")
 
 
 class AIGenerateResponse(BaseModel):

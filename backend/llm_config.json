@@ -8,7 +8,7 @@
     "comment": "CodeBuddy 通道：填入你的 OpenAI 兼容 API 地址和 Key（国内需用代理/中转地址）"
   },
   "deepseek": {
-    "api_key": "sk-b****e3b3",
+    "api_key": "",
     "api_base": "https://api.deepseek.com",
     "model": "deepseek-chat",
     "comment": "DeepSeek 通道：获取 Key → https://platform.deepseek.com/api_keys"

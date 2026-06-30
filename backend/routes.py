@@ -6,6 +6,7 @@ import os
 import re
 import uuid
 import enum
+import time
 import threading
 import asyncio
 from typing import List, Optional
@@ -31,6 +32,7 @@ from schemas import (
 )
 from ai_service import build_local_generation, detect_llm_availability, get_cancel_event, cancel_task, cleanup_task
 from llm_service import chat_with_llm, get_current_provider, get_config, save_config
+from logger import info, debug, warning, error as log_error, log_section, log_step, log_timing, log_save_summary
 
 router = APIRouter()
 
@@ -573,12 +575,13 @@ def ai_generate_cases(data: AIGenerateRequest, db: Session = Depends(get_db)):
         db.commit()
         db.refresh(project)
 
-    # Step 1: 用规则引擎生成树形测试点 + 用例
+    # Step 1: 生成树形测试点 + 用例（根据 use_local_engine 决定是否允许回退到本地规则引擎）
     points_tree, generated_cases = build_local_generation(
         project_name=data.project_name,
         project_description=data.project_description,
         prd_context=data.prd_context,
         test_types=data.test_types,
+        use_local_engine=data.use_local_engine,
     )
 
     # Step 2: 保存树形测试点到数据库
@@ -692,6 +695,7 @@ async def ai_generate_from_doc_stream(
     project_name: str = Form(...),
     project_description: str = Form(""),
     test_types: str = Form("functional"),
+    use_local_engine: bool = Form(False),
     db: Session = Depends(get_db),
 ):
     """
@@ -703,14 +707,20 @@ async def ai_generate_from_doc_stream(
 
     task_id = str(uuid.uuid4())
     cancel_event = get_cancel_event(task_id)
+    
+    log_section(f"SSE REQUEST START: task_id={task_id}")
+    info(f"  Project: {project_name}, files: {[f.filename for f in files if f.filename]}, local_engine={use_local_engine}")
 
     async def event_stream():
+        t_request_start = time.perf_counter()
         # 绑定到当前事件循环，确保线程内的进度回调能正确入队
         loop = asyncio.get_running_loop()
         progress_queue = asyncio.Queue()
 
         try:
             # Step 1: 解析文档
+            log_step("Step 1: Parse documents")
+            t_parse = time.perf_counter()
             yield _sse("status", {"stage": "parsing", "message": "正在读取并解析文档...", "task_id": task_id})
             all_content_parts = []
             file_names = []
@@ -730,10 +740,13 @@ async def ai_generate_from_doc_stream(
                     parse_errors.append(f"{file.filename}: 解析失败 - {str(e)}")
 
             if not all_content_parts:
+                log_error(f"  All files empty or unparseable: {parse_errors}")
                 yield _sse("error", {"message": "所有文件内容均为空或无法解析: " + "; ".join(parse_errors)})
                 return
 
             prd_context = "\n\n---\n\n".join(all_content_parts)
+            log_timing("Document parsing", time.perf_counter() - t_parse, f"{len(file_names)} files, {len(prd_context)} chars")
+            
             yield _sse("status", {
                 "stage": "parsing", "message": f"文档解析完成，共 {len(file_names)} 个文件，{len(prd_context)} 字符",
                 "task_id": task_id,
@@ -741,10 +754,13 @@ async def ai_generate_from_doc_stream(
             })
 
             if cancel_event.is_set():
+                warning("  Task cancelled after parsing")
                 yield _sse("cancelled", {"message": "任务已取消"})
                 return
 
             # Step 2: 拆分测试点
+            log_step("Step 2: AI Generation (LLM)")
+            t_gen = time.perf_counter()
             types_list = [t.strip() for t in test_types.split(",") if t.strip()]
             if not types_list:
                 types_list = ["functional"]
@@ -767,11 +783,13 @@ async def ai_generate_from_doc_stream(
                         test_types=types_list,
                         progress_callback=cb,
                         cancel_event=cancel_event,
+                        use_local_engine=use_local_engine,
                     )
                     _put_progress({"done": True, "points_tree": points_tree, "generated_cases": generated_cases})
                 except InterruptedError:
                     _put_progress({"cancelled": True})
                 except Exception as e:
+                    log_error(f"  Generation thread exception: {type(e).__name__}: {e}")
                     _put_progress({"error": str(e)})
 
             gen_thread = threading.Thread(target=run_generation, daemon=True)
@@ -780,6 +798,7 @@ async def ai_generate_from_doc_stream(
             # 读取进度
             points_tree = None
             generated_cases = None
+            last_heartbeat = time.perf_counter()
             while True:
                 try:
                     msg = await asyncio.wait_for(progress_queue.get(), timeout=0.1)
@@ -788,19 +807,27 @@ async def ai_generate_from_doc_stream(
                         yield _sse("cancelled", {"message": "任务已取消"})
                         gen_thread.join(timeout=5)
                         return
+                    # 每 5 秒发送一次心跳，防止浏览器/代理因长时间无数据而断开 SSE
+                    if time.perf_counter() - last_heartbeat >= 5:
+                        yield ":heartbeat\n\n"
+                        last_heartbeat = time.perf_counter()
                     continue
 
+                last_heartbeat = time.perf_counter()
                 if msg.get("cancelled"):
+                    warning("  Generation cancelled by user")
                     yield _sse("cancelled", {"message": "任务已取消"})
                     gen_thread.join(timeout=5)
                     return
                 if msg.get("error"):
+                    log_error(f"  Generation error: {msg['error']}")
                     yield _sse("error", {"message": f"生成失败: {msg['error']}"})
                     gen_thread.join(timeout=5)
                     return
                 if msg.get("done"):
                     points_tree = msg["points_tree"]
                     generated_cases = msg["generated_cases"]
+                    log_timing("AI Generation total", time.perf_counter() - t_gen, f"points={_count_tree_nodes(points_tree)}, cases={len(generated_cases)}")
                     break
 
                 # 进度消息
@@ -820,72 +847,138 @@ async def ai_generate_from_doc_stream(
                 return
 
             # Step 3: 查找或创建项目
-            project = db.query(Project).filter(Project.name == project_name).first()
-            if not project:
-                project = Project(name=project_name, description=project_description, status="active")
-                db.add(project)
-                db.commit()
-                db.refresh(project)
+            log_step("Step 3: Find/Create project")
+            t_save = time.perf_counter()
+            try:
+                project = db.query(Project).filter(Project.name == project_name).first()
+                if not project:
+                    project = Project(name=project_name, description=project_description, status="active")
+                    db.add(project)
+                    db.commit()
+                    db.refresh(project)
+                    info(f"  Created new project: id={project.id}, name={project_name}")
+                else:
+                    info(f"  Using existing project: id={project.id}, name={project_name}")
+            except Exception as e:
+                db.rollback()
+                log_error(f"  Create/query project FAILED: {e}")
+                raise
 
             yield _sse("status", {"stage": "saving", "message": "正在保存测试点和用例...", "task_id": task_id})
 
             # Step 4: 保存测试点
-            created_points = []
-            _save_point_tree(db, project.id, points_tree, None, created_points)
+            log_step("Step 4: Save test points")
+            t_points = time.perf_counter()
+            try:
+                created_points = []
+                _save_point_tree(db, project.id, points_tree, None, created_points)
+                db.commit()
+                log_timing("Save test points", time.perf_counter() - t_points, f"{len(created_points)} points")
+            except Exception as e:
+                db.rollback()
+                log_error(f"  Save test points FAILED: {e}")
+                raise
+
+            yield _sse("progress", {"stage": "saving", "current": 1, "total": 3, "message": f"已保存 {len(created_points)} 个测试点，正在保存用例...", "task_id": task_id})
 
             # Step 5: 保存用例
-            created_cases = []
-            point_name_to_id = {p["name"]: p["id"] for p in created_points}
-            for c in generated_cases:
-                point_name = c.get("_point_name", "")
-                point_id = point_name_to_id.get(point_name)
-                case = TestCase(
-                    project_id=project.id, test_point_id=point_id,
-                    title=c["title"],
-                    description=c.get("description", ""),
-                    preconditions=c.get("preconditions", ""),
-                    test_steps=c.get("test_steps", "[]"),
-                    test_data=c.get("test_data", ""),
-                    test_type=TestType(c.get("test_type", "functional")),
-                    priority=Priority(c.get("priority", "P2")),
-                    severity=Severity(c.get("severity", "medium")),
-                    tags=c.get("tags", ""), author="AI",
-                    expected_result=c.get("expected_result", ""),
-                )
-                db.add(case)
-                db.flush()
-                created_cases.append(case)
-            db.commit()
-            for c in created_cases:
-                db.refresh(c)
+            log_step(f"Step 5: Save {len(generated_cases)} test cases")
+            t_cases = time.perf_counter()
+            try:
+                created_cases = []
+                point_name_to_id = {p["name"]: p["id"] for p in created_points}
+                total_cases = len(generated_cases)
+                for idx, c in enumerate(generated_cases):
+                    point_name = c.get("_point_name", "")
+                    point_id = point_name_to_id.get(point_name)
+
+                    # 字段标准化
+                    title = _trunc_str(c.get("title", "未命名用例"), max_len=200)
+                    description = _trunc_str(c.get("description", ""), max_len=5000)
+                    preconditions = _trunc_str(c.get("preconditions", ""), max_len=5000)
+                    test_steps = _safe_json_str(c.get("test_steps", "[]"), max_len=5000)
+                    test_data = _trunc_str(c.get("test_data", ""), max_len=2000)
+                    expected_result = _trunc_str(c.get("expected_result", ""), max_len=5000)
+                    tags = _trunc_str(c.get("tags", ""), max_len=500)
+
+                    try:
+                        test_type = TestType(c.get("test_type", "functional"))
+                    except Exception:
+                        test_type = TestType.FUNCTIONAL
+                    try:
+                        priority = Priority(c.get("priority", "P2"))
+                    except Exception:
+                        priority = Priority.P2
+                    try:
+                        severity = Severity(c.get("severity", "medium"))
+                    except Exception:
+                        severity = Severity.MEDIUM
+
+                    case = TestCase(
+                        project_id=project.id, test_point_id=point_id,
+                        title=title,
+                        description=description,
+                        preconditions=preconditions,
+                        test_steps=test_steps,
+                        test_data=test_data,
+                        test_type=test_type,
+                        priority=priority,
+                        severity=severity,
+                        tags=tags, author="AI",
+                        expected_result=expected_result,
+                    )
+                    db.add(case)
+                    created_cases.append(case)
+
+                    # 每 50 条发送一次进度，避免前端长时间无反馈
+                    if (idx + 1) % 50 == 0:
+                        yield _sse("progress", {"stage": "saving", "current": idx + 1, "total": total_cases, "message": f"正在保存用例 ({idx + 1}/{total_cases})...", "task_id": task_id})
+
+                db.commit()
+                log_timing("Save test cases", time.perf_counter() - t_cases, f"{len(created_cases)} cases")
+            except Exception as e:
+                db.rollback()
+                log_error(f"  Save test cases FAILED: {e}")
+                raise
+
+            yield _sse("progress", {"stage": "saving", "current": 2, "total": 3, "message": f"已保存 {len(created_cases)} 条用例，正在汇总到知识库...", "task_id": task_id})
 
             # Step 6: 汇总到知识库
-            modules = extract_modules_from_content(prd_context)
-            tables = extract_tables_from_content(prd_context)
-            summary = build_kb_summary(project_name, len(created_points), len(created_cases), modules, prd_context)
+            log_step("Step 6: Knowledge base summary")
+            t_kb = time.perf_counter()
+            try:
+                modules = extract_modules_from_content(prd_context)
+                tables = extract_tables_from_content(prd_context)
+                summary = build_kb_summary(project_name, len(created_points), len(created_cases), modules, prd_context)
 
-            kb_entry = KnowledgeBase(
-                project_id=project.id,
-                title=f"{project_name} - 用例生成记录",
-                knowledge_type=KnowledgeType.BUSINESS,
-                source_type="ai_summary",
-                source_filename=", ".join(file_names),
-                raw_content=prd_context,
-                summary=summary,
-                extracted_modules=json.dumps(modules, ensure_ascii=False),
-                extracted_tables=json.dumps(tables[:5], ensure_ascii=False),
-                key_points=json.dumps([], ensure_ascii=False),
-                case_count=len(created_cases),
-                point_count=len(created_points),
-                quality_score=70,
-                structure_level="tagged" if modules else "text",
-                completeness=min(len(prd_context) // 500, 100),
-                version="v1.0",
-                tags="AI生成," + project_name,
-            )
-            db.add(kb_entry)
-            db.commit()
-            db.refresh(kb_entry)
+                kb_entry = KnowledgeBase(
+                    project_id=project.id,
+                    title=f"{project_name} - 用例生成记录",
+                    knowledge_type=KnowledgeType.BUSINESS,
+                    source_type="ai_summary",
+                    source_filename=", ".join(file_names),
+                    raw_content=prd_context,
+                    summary=summary,
+                    extracted_modules=json.dumps(modules, ensure_ascii=False),
+                    extracted_tables=json.dumps(tables[:5], ensure_ascii=False),
+                    key_points=json.dumps([], ensure_ascii=False),
+                    case_count=len(created_cases),
+                    point_count=len(created_points),
+                    quality_score=70,
+                    structure_level="tagged" if modules else "text",
+                    completeness=min(len(prd_context) // 500, 100),
+                    version="v1.0",
+                    tags="AI生成," + project_name,
+                )
+                db.add(kb_entry)
+                db.commit()
+                db.refresh(kb_entry)
+                log_timing("Knowledge base summary", time.perf_counter() - t_kb)
+            except Exception as e:
+                db.rollback()
+                log_error(f"  Knowledge base summary FAILED: {e}")
+                # 知识库失败不阻断主流程，继续返回已保存的用例
+                kb_entry = None
 
             # Step 7: 构建返回结果
             result_points = _build_point_tree(
@@ -911,6 +1004,11 @@ async def ai_generate_from_doc_stream(
 
             uncovered = _find_uncovered_modules(prd_context, points_tree, generated_cases)
 
+            total_elapsed = time.perf_counter() - t_request_start
+            log_save_summary(len(created_points), len(created_cases), total_elapsed)
+            info(f"  ✅ SSE DONE: project_id={project.id}, points={len(created_points)}, cases={len(created_cases)}, total_time={total_elapsed:.1f}s")
+            log_section(f"SSE REQUEST COMPLETE: task_id={task_id} ({total_elapsed:.1f}s)")
+
             yield _sse("done", {
                 "project_id": project.id,
                 "points": _serialize_points(result_points),
@@ -924,6 +1022,10 @@ async def ai_generate_from_doc_stream(
             })
 
         except Exception as e:
+            total_elapsed = time.perf_counter() - t_request_start
+            log_error(f"  ❌ SSE ERROR after {total_elapsed:.1f}s: {type(e).__name__}: {e}")
+            import traceback
+            debug(f"  Traceback: {traceback.format_exc()}")
             yield _sse("error", {"message": f"生成失败: {str(e)}"})
         finally:
             cleanup_task(task_id)
@@ -980,6 +1082,7 @@ async def ai_generate_from_doc(
     project_name: str = Form(...),
     project_description: str = Form(""),
     test_types: str = Form("functional"),
+    use_local_engine: bool = Form(False),
     db: Session = Depends(get_db),
 ):
     """
@@ -1024,12 +1127,13 @@ async def ai_generate_from_doc(
         db.commit()
         db.refresh(project)
 
-    # Step 4: AI 生成测试点和用例
+    # Step 4: AI 生成测试点和用例（根据 use_local_engine 决定是否允许回退到本地规则引擎）
     points_tree, generated_cases = build_local_generation(
         project_name=project_name,
         project_description=project_description,
         prd_context=prd_context,
         test_types=types_list,
+        use_local_engine=use_local_engine,
     )
 
     # Step 5: 保存测试点
@@ -1121,32 +1225,79 @@ async def ai_generate_from_doc(
     )
 
 
-def _save_point_tree(db, project_id, tree_nodes, parent_id, created_list):
-    """递归保存测试点树"""
-    for node in tree_nodes:
-        point = TestPoint(
-            project_id=project_id,
-            parent_id=parent_id,
-            name=node["name"],
-            description=node.get("description", ""),
-            priority=Priority(node.get("priority", "P2")),
-            sort_order=node.get("sort_order", 0),
-        )
-        db.add(point)
-        db.flush()
-        created_list.append({"id": point.id, "name": node["name"]})
-
+def _count_tree_nodes(tree: list) -> int:
+    """递归统计树节点总数"""
+    count = 0
+    for node in (tree or []):
+        count += 1
         children = node.get("children", [])
         if children:
-            _save_point_tree(db, project_id, children, point.id, created_list)
+            count += _count_tree_nodes(children)
+    return count
+
+
+def _safe_json_str(value, max_len: int = 5000) -> str:
+    """将值安全转换为 JSON 字符串，截断超长内容"""
+    if value is None:
+        return "[]"
+    if isinstance(value, (list, dict)):
+        text = json.dumps(value, ensure_ascii=False)
+    else:
+        text = str(value)
+    if len(text) > max_len:
+        text = text[:max_len - 3] + "..."
+    return text
+
+
+def _trunc_str(value, max_len: int = 200) -> str:
+    """截断字符串到数据库字段长度"""
+    text = str(value or "")
+    if len(text) > max_len:
+        return text[:max_len - 3] + "..."
+    return text
+
+
+def _save_point_tree(db, project_id, tree_nodes, parent_id, created_list):
+    """递归保存测试点树，带异常隔离"""
+    for idx, node in enumerate(tree_nodes):
+        try:
+            name = _trunc_str(node.get("name", f"未命名测试点_{idx}"), max_len=200)
+            description = _trunc_str(node.get("description", ""), max_len=5000)
+            priority_val = node.get("priority", "P2")
+            try:
+                priority = Priority(priority_val)
+            except Exception:
+                priority = Priority.P2
+
+            point = TestPoint(
+                project_id=project_id,
+                parent_id=parent_id,
+                name=name,
+                description=description,
+                priority=priority,
+                sort_order=node.get("sort_order", idx),
+            )
+            db.add(point)
+            db.flush()
+            created_list.append({"id": point.id, "name": name})
+
+            children = node.get("children", [])
+            if children:
+                _save_point_tree(db, project_id, children, point.id, created_list)
+        except Exception as e:
+            log_error(f"  Save test point FAILED: node='{node.get('name', 'unknown')}', error={e}")
+            raise
 
 
 @router.get("/ai/status")
 def ai_status():
+    provider = detect_llm_availability()
+    cfg = get_config()
     return {
-        "mode": detect_llm_availability(),
-        "available_modes": ["local"],
-        "description": "当前使用本地规则引擎生成（基于 test-master 规范模板）。输入 PRD 后自动按树形结构拆分测试点并生成用例。"
+        "mode": provider,
+        "available_modes": ["local", "codebuddy", "deepseek"],
+        "current_provider": cfg.get("provider", "codebuddy"),
+        "description": "AI 模式选择：local=本地规则引擎（无需API Key），codebuddy/deepseek=LLM AI生成（需配置API Key）。LLM模式下默认不会自动回退到本地引擎，需要手动选择本地引擎模式。"
     }
 
 

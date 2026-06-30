@@ -1283,14 +1283,16 @@ function AIGenerate({ onSwitchToCases, onOpenAiChat }) {
     test_types: ["functional"],
     files: [],
   });
-  const [loading, setLoading] = useState(false);
-  const [progress, setProgress] = useState(null); // { stage, current, total, message, task_id }
-  const [result, setResult] = useState(null);
-  const [error, setError] = useState("");
-  const [expanded, setExpanded] = useState({});
-  const [selectedCaseIds, setSelectedCaseIds] = useState(new Set());
-  const abortRef = React.useRef(null);
-  const taskIdRef = React.useRef(null);
+    const [loading, setLoading] = useState(false);
+    const [progress, setProgress] = useState(null); // { stage, current, total, message, task_id }
+    const [result, setResult] = useState(null);
+    const [error, setError] = useState("");
+    const [expanded, setExpanded] = useState({});
+    const [selectedCaseIds, setSelectedCaseIds] = useState(new Set());
+    const abortRef = React.useRef(null);
+    const taskIdRef = React.useRef(null);
+    const lastMsgTimeRef = React.useRef(null);
+    const heartbeatTimerRef = React.useRef(null);
 
   useEffect(() => { api.get("/projects").then(setProjects); }, []);
 
@@ -1301,6 +1303,7 @@ function AIGenerate({ onSwitchToCases, onOpenAiChat }) {
         fetch(`/api/ai/cancel/${taskIdRef.current}`, { method: "POST" }).catch(() => {});
       }
       if (abortRef.current) abortRef.current.abort();
+      if (heartbeatTimerRef.current) clearInterval(heartbeatTimerRef.current);
     };
   }, []);
 
@@ -1318,6 +1321,7 @@ function AIGenerate({ onSwitchToCases, onOpenAiChat }) {
       fetch(`/api/ai/cancel/${taskIdRef.current}`, { method: "POST" }).catch(() => {});
     }
     if (abortRef.current) abortRef.current.abort();
+    if (heartbeatTimerRef.current) clearInterval(heartbeatTimerRef.current);
     setLoading(false);
     setProgress(null);
     setError("任务已取消");
@@ -1365,6 +1369,21 @@ function AIGenerate({ onSwitchToCases, onOpenAiChat }) {
     fd.append("project_description", form.project_description);
     fd.append("test_types", form.test_types.join(","));
 
+    lastMsgTimeRef.current = Date.now();
+    if (heartbeatTimerRef.current) clearInterval(heartbeatTimerRef.current);
+    heartbeatTimerRef.current = setInterval(() => {
+      if (!loading || !lastMsgTimeRef.current) return;
+      const idleSec = (Date.now() - lastMsgTimeRef.current) / 1000;
+      if (idleSec > 60) {
+        setProgress(prev => prev ? {
+          ...prev,
+          message: (prev.message || "处理中") + "（连接似乎较慢，后端仍在处理，请稍候...）",
+        } : prev);
+        // 只提示一次，避免刷屏
+        lastMsgTimeRef.current = Date.now();
+      }
+    }, 5000);
+
     fetch("/api/ai/generate-from-doc-stream", {
       method: "POST",
       body: fd,
@@ -1382,6 +1401,7 @@ function AIGenerate({ onSwitchToCases, onOpenAiChat }) {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
+        lastMsgTimeRef.current = Date.now();
 
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split("\n");
@@ -1406,10 +1426,13 @@ function AIGenerate({ onSwitchToCases, onOpenAiChat }) {
       if (e.name === "AbortError") {
         // 用户取消，不报错
       } else {
-        setError("生成失败：" + e.message);
+        setError("生成失败：" + e.message + "（长时间任务可能被浏览器断开，可刷新页面后在项目中查看已保存结果）");
         setLoading(false);
         setProgress(null);
       }
+    }).finally(() => {
+      if (heartbeatTimerRef.current) clearInterval(heartbeatTimerRef.current);
+      heartbeatTimerRef.current = null;
     });
   };
 

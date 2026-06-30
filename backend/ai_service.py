@@ -11,8 +11,10 @@ AI 用例生成服务 —— 基于 LLM 的专业测试点拆分 + 用例生成�
 
 import json
 import os
+import time
 from typing import List, Dict, Any, Tuple, Optional, Union
-from llm_service import _call_openai_compatible, get_current_provider, get_config
+from llm_service import _call_openai_compatible, _call_llm_raw, get_current_provider, get_config
+from logger import info, debug, warning, error as log_error, log_section, log_step, log_timing, log_save_summary
 
 
 # ============================================================
@@ -215,14 +217,27 @@ def build_local_generation(
     test_types: List[str],
     progress_callback=None,
     cancel_event: threading.Event = None,
+    use_local_engine: bool = False,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     生成测试点树 + 用例。
     优化：一次 LLM 调用同时完成拆分+用例生成，大幅减少耗时。
-    如果 LLM 不可用则回退到规则引擎。
+    
+    参数：
+    - use_local_engine: 是否允许使用本地规则引擎。
+      * True: LLM 不可用时自动回退到本地规则引擎
+      * False (默认): 仅使用 LLM，失败时报错不自动回退
+    
     支持 progress_callback(stage, current, total, message) 进度回调。
     支持 cancel_event 取消。
     """
+    t_start = time.perf_counter()
+    log_section(f"AI GENERATION START: {project_name}")
+    info(f"  Project: {project_name}, desc: {project_description[:100]}")
+    info(f"  PRD context length: {len(prd_context)} chars")
+    info(f"  Test types: {test_types}")
+    info(f"  Use local engine fallback: {use_local_engine}")
+    
     if cancel_event is None:
         cancel_event = threading.Event()
 
@@ -230,51 +245,82 @@ def build_local_generation(
         progress_callback("parsing", 0, 1, "正在调用 AI 分析文档并生成测试用例...")
     
     # 尝试一次 LLM 调用完成拆分+用例生成
+    log_step("Step 1: One-shot split + generate (一次调用)")
+    t1 = time.perf_counter()
     points_tree, all_cases = _llm_split_and_generate(project_name, project_description, prd_context, test_types)
+    elapsed_one_shot = time.perf_counter() - t1
+    log_timing("One-shot LLM call", elapsed_one_shot, f"success={points_tree is not None and all_cases is not None}")
     
     if cancel_event.is_set():
+        warning("  Task cancelled after one-shot attempt")
         raise InterruptedError("任务已取消")
     
     if points_tree is not None and all_cases is not None:
+        leaf = _collect_leaf_points(points_tree)
+        info(f"  ✅ One-shot success: {len(leaf)} leaf points, {len(all_cases)} cases")
         if progress_callback:
-            leaf = _collect_leaf_points(points_tree)
             progress_callback("generating", len(all_cases), len(all_cases),
                 f"AI 已生成 {len(leaf)} 个测试点、{len(all_cases)} 条用例")
+        total_elapsed = time.perf_counter() - t_start
+        log_save_summary(len(leaf), len(all_cases), total_elapsed)
         return points_tree, all_cases
     
-    # 回退：两步法
+    # LLM 一步法失败，尝试两步法
+    warning("  ⚠️ One-shot failed, falling back to two-step method")
     if progress_callback:
         progress_callback("parsing", 0, 1, "正在解析文档并拆分测试点...")
     
-    points_tree = _llm_split_test_points(project_name, project_description, prd_context)
+    log_step("Step 2a: Split test points (拆分测试点)")
+    t2 = time.perf_counter()
+    points_tree = _llm_split_test_points(
+        project_name, project_description, prd_context, use_local_engine
+    )
+    elapsed_split = time.perf_counter() - t2
+    log_timing("Split test points", elapsed_split)
     
     if cancel_event.is_set():
+        warning("  Task cancelled after split step")
         raise InterruptedError("任务已取消")
+    
+    # 检查是否是本地引擎回退的结果
+    _is_local_fallback = getattr(points_tree, '_local_fallback', False) if hasattr(points_tree, '_local_fallback') else False
+    if _is_local_fallback:
+        warning("  Using LOCAL ENGINE fallback for test points")
     
     leaf_points = _collect_leaf_points(points_tree)
     total_points = len(leaf_points)
+    info(f"  Split result: {total_points} leaf points")
     
     if total_points == 0:
+        warning("  ⚠️ No leaf points generated, returning empty")
         return points_tree, []
     
     # 增大 batch_size 减少调用轮次
     batch_size = 15
     all_cases = []
     completed = 0
+    batch_count = (total_points + batch_size - 1) // batch_size
     
-    for batch_start in range(0, total_points, batch_size):
+    log_step(f"Step 2b: Generate cases ({batch_count} batches, {total_points} points)")
+    t_gen_start = time.perf_counter()
+    
+    for batch_idx, batch_start in enumerate(range(0, total_points, batch_size)):
         if cancel_event.is_set():
+            warning(f"  Task cancelled at batch {batch_idx+1}/{batch_count}")
             raise InterruptedError("任务已取消")
         
         batch = leaf_points[batch_start:batch_start + batch_size]
+        t_batch = time.perf_counter()
         
         if progress_callback:
             progress_callback("generating", completed, total_points,
                 f"正在生成用例 ({completed}/{total_points})...")
         
         cases_for_batch = _llm_generate_cases_batch(
-            project_name, project_description, batch, test_types, cancel_event
+            project_name, project_description, batch, test_types, cancel_event, use_local_engine
         )
+        
+        batch_elapsed = time.perf_counter() - t_batch
         
         for case_group in cases_for_batch:
             point_name = case_group.get("_point_name", "")
@@ -285,10 +331,15 @@ def build_local_generation(
             all_cases.extend(cases)
         
         completed += len(batch)
+        info(f"  Batch {batch_idx+1}/{batch_count}: {len(cases_for_batch)} groups, {sum(len(g.get('_cases',[])) for g in cases_for_batch)} cases, {batch_elapsed:.1f}s")
         
         if progress_callback:
             progress_callback("generating", completed, total_points,
                 f"已生成 {len(all_cases)} 条用例 ({completed}/{total_points} 个测试点)")
+    
+    total_elapsed = time.perf_counter() - t_start
+    info(f"  ✅ Two-step complete: {total_points} points → {len(all_cases)} cases")
+    log_save_summary(total_points, len(all_cases), total_elapsed)
     
     return points_tree, all_cases
 
@@ -299,9 +350,12 @@ def _llm_generate_cases_batch(
     batch_points: List[Dict[str, Any]],
     test_types: List[str],
     cancel_event: threading.Event = None,
+    use_local_engine: bool = False,
 ) -> List[Dict[str, Any]]:
     """
     批量调用 LLM 为多个测试点生成用例。
+    当 use_local_engine=True 时，LLM 不可用会自动回退到本地规则引擎；
+    当 use_local_engine=False 时，LLM 不可用则抛出异常。
     返回 [{_point_name: "...", _cases: [...]}, ...]
     """
     types_str = "、".join(test_types)
@@ -381,15 +435,21 @@ def _llm_generate_cases_batch(
     except Exception as e:
         print(f"[AI Service] LLM 批量生成用例失败: {e}，回退到逐点规则引擎")
     
-    # 回退：逐个用规则引擎
-    output = []
-    for pt in batch_points:
-        if cancel_event and cancel_event.is_set():
-            break
-        cases = _rule_based_cases(project_name, project_description,
-            pt["name"], pt.get("description", ""), test_types)
-        output.append({"_point_name": pt["name"], "_cases": cases})
-    return output
+    # 根据 use_local_engine 决定是否回退
+    if use_local_engine:
+        output = []
+        for pt in batch_points:
+            if cancel_event and cancel_event.is_set():
+                break
+            cases = _rule_based_cases(project_name, project_description,
+                pt["name"], pt.get("description", ""), test_types)
+            output.append({"_point_name": pt["name"], "_cases": cases})
+        return output
+    else:
+        raise RuntimeError(
+            "AI 生成用例失败：LLM 服务不可用，且未启用本地规则引擎回退。"
+            "请在 AI 模式中选择「本地引擎」以使用规则引擎生成，或检查 LLM API 配置。"
+        )
 
 
 
@@ -484,8 +544,11 @@ def _llm_split_test_points(
     project_name: str,
     project_description: str,
     prd_context: str,
+    use_local_engine: bool = False,
 ) -> List[Dict[str, Any]]:
-    """调用 LLM 进行专业的测试点树拆分"""
+    """调用 LLM 进行专业的测试点树拆分。
+    当 use_local_engine=True 时，LLM 不可用会自动回退到本地规则引擎；
+    当 use_local_engine=False 时，LLM 不可用则抛出异常。"""
     user_prompt = f"""请根据以下需求文档，按专业测试方法论拆分测试点树。
 
 ## 项目信息
@@ -512,8 +575,14 @@ def _llm_split_test_points(
     except Exception as e:
         print(f"[AI Service] LLM 拆分测试点失败: {e}，回退到规则引擎")
     
-    # 回退：使用规则引擎
-    return _rule_based_split(project_name, project_description, prd_context)
+    # 根据 use_local_engine 决定是否回退
+    if use_local_engine:
+        return _rule_based_split(project_name, project_description, prd_context)
+    else:
+        raise RuntimeError(
+            "AI 生成失败：LLM 服务不可用，且未启用本地规则引擎回退。"
+            "请在 AI 模式中选择「本地引擎」以使用规则引擎生成，或检查 LLM API 配置。"
+        )
 
 
 def _llm_generate_cases(
@@ -522,8 +591,11 @@ def _llm_generate_cases(
     point_name: str,
     point_description: str,
     test_types: List[str],
+    use_local_engine: bool = False,
 ) -> List[Dict[str, Any]]:
-    """调用 LLM 为测试点生成用例"""
+    """调用 LLM 为测试点生成用例。
+    当 use_local_engine=True 时，LLM 不可用会自动回退到本地规则引擎；
+    当 use_local_engine=False 时，LLM 不可用则抛出异常。"""
     types_str = "、".join(test_types)
     user_prompt = f"""请为以下测试点编写测试用例。
 
@@ -569,8 +641,14 @@ def _llm_generate_cases(
     except Exception as e:
         print(f"[AI Service] LLM 生成用例失败: {e}，回退到规则引擎")
     
-    # 回退：使用规则引擎
-    return _rule_based_cases(project_name, project_description, point_name, point_description, test_types)
+    # 根据 use_local_engine 决定是否回退
+    if use_local_engine:
+        return _rule_based_cases(project_name, project_description, point_name, point_description, test_types)
+    else:
+        raise RuntimeError(
+            "AI 生成用例失败：LLM 服务不可用，且未启用本地规则引擎回退。"
+            "请在 AI 模式中选择「本地引擎」以使用规则引擎生成，或检查 LLM API 配置。"
+        )
 
 
 def _call_openai_with_prompt(
@@ -581,84 +659,223 @@ def _call_openai_with_prompt(
 ) -> Optional[Any]:
     """
     调用 LLM 并解析 JSON 响应。
+    直接获取原始 LLM 返回内容（不经聊天格式解析），然后从完整 JSON 中提取数据。
     - response_key 指定时返回 data[response_key]
     - response_key 为 None 时返回整个解析后的 JSON 对象/数组
     带重试机制，解析失败时自动重试。
     """
-    import time
     
     provider = get_current_provider()
+    info(f"🔵 AI SERVICE CALL: provider={provider}, response_key={response_key}, max_retries={max_retries}")
+    debug(f"  System prompt preview ({len(system_prompt)} chars): {system_prompt[:150]}...")
+    debug(f"  User prompt preview ({len(user_prompt)} chars): {user_prompt[:150]}...")
     
     for attempt in range(max_retries + 1):
         try:
-            result = _call_openai_compatible(system_prompt, user_prompt, provider)
-            reply = result.get("reply", "")
+            t_call = time.perf_counter()
+            raw_content = _call_llm_raw(system_prompt, user_prompt, provider)
+            call_elapsed = time.perf_counter() - t_call
             
-            data = _extract_json(reply)
+            is_error = raw_content.startswith("❌") or raw_content.startswith("⚠️")
+            info(f"  Attempt {attempt+1}/{max_retries+1}: LLM call done in {call_elapsed:.1f}s, is_error={is_error}, content_len={len(raw_content)}")
+            
+            # 检查是否是错误信息
+            if is_error:
+                log_error(f"  LLM returned error: {raw_content[:300]}")
+                raise RuntimeError(raw_content)
+            
+            t_parse = time.perf_counter()
+            data = _extract_json(raw_content)
+            parse_elapsed = time.perf_counter() - t_parse
+            
             if data is None:
+                warning(f"  Attempt {attempt+1}: _extract_json returned None after {parse_elapsed:.1f}s")
+                debug(f"  Raw content preview: {raw_content[:500]}")
                 if attempt < max_retries:
+                    info(f"  → Retrying with format hint...")
                     user_prompt += "\n\n⚠️ 上次回复格式不正确，请务必输出合法的 JSON，不要用 markdown 代码块包裹。"
                     time.sleep(1)
                 continue
             
+            info(f"  Attempt {attempt+1}: JSON parsed in {parse_elapsed:.1f}s, type={type(data).__name__}, keys={list(data.keys()) if isinstance(data,dict) else 'list'}")
+            
             if response_key is None:
                 # 返回整个对象
+                if isinstance(data, dict):
+                    points_count = len(data.get("points_tree", []))
+                    cases_count = len(data.get("cases", []))
+                    info(f"  ✅ One-shot response: {points_count} modules, {cases_count} cases")
                 return data
             
             if isinstance(data, dict) and response_key in data:
-                return data[response_key]
+                result = data[response_key]
+                info(f"  ✅ Extracted '{response_key}': {len(result) if isinstance(result, (list,dict)) else 'scalar'} items")
+                return result
             
             if isinstance(data, list):
+                info(f"  ✅ Data is list: {len(data)} items")
                 return data
             
+            warning(f"  Attempt {attempt+1}: response_key='{response_key}' not found, data keys={list(data.keys()) if isinstance(data,dict) else 'N/A'}")
             if attempt < max_retries:
+                info(f"  → Retrying with format hint...")
                 user_prompt += "\n\n⚠️ 上次回复格式不正确，请务必输出合法的 JSON，不要用 markdown 代码块包裹。"
                 time.sleep(1)
                 
         except Exception as e:
+            elapsed = time.perf_counter() - t_call if 't_call' in dir() else 0
+            log_error(f"  Attempt {attempt+1}: Exception: {type(e).__name__}: {str(e)[:200]}")
             if attempt < max_retries:
+                info(f"  → Retrying...")
                 time.sleep(1)
                 continue
             raise e
     
+    log_error(f"  All {max_retries+1} attempts failed, returning None")
     return None
 
 
 def _extract_json(text: str) -> Optional[Dict]:
-    """从文本中提取 JSON 对象或数组"""
+    """从文本中提取 JSON 对象或数组，带多重容错机制"""
     if not text:
+        debug("  _extract_json: empty text")
         return None
+    
+    original = text
+    text = text.strip()
+    debug(f"  _extract_json: input_len={len(original)}, starts_with=[{{: {text.startswith('{')}, [: {text.startswith('[')}")
+    
+    # 移除 markdown 代码块 — 支持多种格式
+    import re
+    
+    # 去除开头 ``` 标记（可能带语言标识）
+    text = re.sub(r'^```[a-zA-Z]*\s*\n?', '', text)
+    # 去除结尾 ``` 标记
+    text = re.sub(r'\n?```\s*$', '', text)
+    
+    # 如果替换后变空了，恢复原文并尝试其他方式
+    if not text.strip():
+        text = original.strip()
+        debug("  _extract_json: became empty after markdown strip, using original")
+    
+    # 如果文本不以 { 或 [ 开头，尝试找到 JSON 起始位置
+    if not (text.strip().startswith('{') or text.strip().startswith('[')):
+        first_brace = text.find('{')
+        first_bracket = text.find('[')
+        start_idx = -1
+        if first_brace != -1 and first_bracket != -1:
+            start_idx = min(first_brace, first_bracket)
+        elif first_brace != -1:
+            start_idx = first_brace
+        elif first_bracket != -1:
+            start_idx = first_bracket
+        
+        if start_idx != -1:
+            text = text[start_idx:]
+            debug(f"  _extract_json: found JSON at offset {start_idx}")
     
     text = text.strip()
     
-    # 移除 markdown 代码块
-    if text.startswith("```"):
-        lines = text.split("\n")
-        # 去掉首行 ```json 或 ```
-        if lines[0].startswith("```"):
-            lines = lines[1:]
-        # 去掉末行 ```
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-        text = "\n".join(lines)
-    
     # 尝试直接解析
     try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        pass
+        result = json.loads(text)
+        debug(f"  _extract_json: direct parse SUCCESS")
+        return result
+    except json.JSONDecodeError as e:
+        debug(f"  _extract_json: direct parse FAILED: {e}, pos={e.pos}, around: ...{text[max(0,e.pos-30):e.pos+30]}...")
     
-    # 尝试找到 JSON 对象
+    # 尝试找到 JSON 对象边界（优先用大括号）
     for start_char, end_char in [("{", "}"), ("[", "]")]:
         start = text.find(start_char)
         end = text.rfind(end_char)
         if start != -1 and end != -1 and end > start:
+            candidate = text[start:end + 1]
             try:
-                return json.loads(text[start:end + 1])
-            except json.JSONDecodeError:
-                continue
+                result = json.loads(candidate)
+                debug(f"  _extract_json: boundary parse SUCCESS ({start_char}..{end_char})")
+                return result
+            except json.JSONDecodeError as e:
+                debug(f"  _extract_json: boundary parse FAILED ({start_char}..{end_char}): {e}, pos={e.pos}, around: ...{candidate[max(0,e.pos-30):e.pos+30]}...")
     
+    # 容错处理：尝试修复常见 JSON 格式问题
+    
+    # 1. 移除尾随逗号（trailing commas）
+    if text.startswith("{") or text.startswith("["):
+        fixed = re.sub(r',(\s*[}\]])', r'\1', text)
+        try:
+            result = json.loads(fixed)
+            debug(f"  _extract_json: trailing-comma fix SUCCESS")
+            return result
+        except json.JSONDecodeError:
+            pass
+    
+    # 2. 修复字符串值中的未转义换行符（DeepSeek 常见问题）
+    if text.startswith("{") or text.startswith("["):
+        try:
+            fixed = _fix_unescaped_newlines_in_json(text)
+            if fixed != text:
+                debug(f"  _extract_json: trying unescaped-newline fix...")
+                result = json.loads(fixed)
+                debug(f"  _extract_json: unescaped-newline fix SUCCESS!")
+                return result
+        except json.JSONDecodeError:
+            pass
+    
+    log_error(f"  _extract_json: ALL attempts FAILED for text_len={len(original)}")
+    debug(f"  _extract_json: first 500 chars: {original[:500]}")
     return None
+
+
+def _fix_unescaped_newlines_in_json(text: str) -> str:
+    """修复 JSON 字符串值中未转义的真实换行符
+    
+    DeepSeek 等模型有时会在 JSON 字符串值中输出真实的换行符，
+    而非转义的 \\n，这会导致 json.loads 失败。
+    此函数尝试修复这种情况。
+    """
+    result = []
+    i = 0
+    in_string = False
+    escape_next = False
+    brace_depth = 0
+    
+    while i < len(text):
+        ch = text[i]
+        
+        if escape_next:
+            result.append(ch)
+            escape_next = False
+            i += 1
+            continue
+        
+        if ch == '\\':
+            result.append(ch)
+            escape_next = True
+            i += 1
+            continue
+        
+        if ch == '"' and not escape_next:
+            in_string = not in_string
+            result.append(ch)
+            i += 1
+            continue
+        
+        if in_string:
+            # 在字符串内部，真实换行符替换为 \\n
+            if ch == '\n':
+                result.append('\\n')
+            elif ch == '\r':
+                result.append('\\r')
+            elif ch == '\t':
+                result.append('\\t')
+            else:
+                result.append(ch)
+        else:
+            result.append(ch)
+        
+        i += 1
+    
+    return ''.join(result)
 
 
 def _validate_and_clean_tree(nodes: List[Dict]) -> List[Dict]:

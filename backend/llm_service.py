@@ -5,8 +5,10 @@ LLM 返回结构化 JSON（reply + actions），后端解析并执行真实数�
 """
 import json
 import os
+import time
 import urllib.request
 from typing import Dict, Any
+from logger import info, debug, warning, error as log_error, log_api_call, log_llm_response, log_section, log_step
 
 
 CONFIG_PATH = os.path.join(os.path.dirname(__file__), "llm_config.json")
@@ -235,20 +237,36 @@ def chat_with_llm(
 
 
 def _call_openai_compatible(system_prompt: str, user_prompt: str, provider: str) -> Dict[str, Any]:
-    """通过 OpenAI 兼容 API 调用 LLM，解析 JSON 返回"""
+    """通过 OpenAI 兼容 API 调用 LLM，解析 JSON 返回（用于聊天模式）"""
+    raw_content = _call_llm_raw(system_prompt, user_prompt, provider)
+    if raw_content.startswith("❌") or raw_content.startswith("⚠️"):
+        return {"reply": raw_content, "actions": []}
+    return _parse_llm_json(raw_content)
+
+
+def _call_llm_raw(system_prompt: str, user_prompt: str, provider: str, max_tokens: int = None) -> str:
+    """通过 OpenAI 兼容 API 调用 LLM，返回原始文本内容（不做 JSON 解析）。
+    供 AI 生成等需要完整 JSON 响应的场景使用。"""
+    t_start = time.perf_counter()
+    
     cfg = get_config()
     provider_cfg = cfg.get(provider, {})
     api_key = provider_cfg.get("api_key", "") or os.getenv(f"{provider.upper()}_API_KEY", "")
     api_base = provider_cfg.get("api_base", "https://api.openai.com/v1")
     model = provider_cfg.get("model", "gpt-4o")
 
+    total_prompt_len = len(system_prompt) + len(user_prompt)
+    info(f"🔵 LLM CALL START: provider={provider}, model={model}, prompt_len={total_prompt_len}, max_tokens={max_tokens}")
+    debug(f"  API base: {api_base}")
+    debug(f"  System prompt preview: {system_prompt[:200]}...")
+    debug(f"  User prompt preview: {user_prompt[:200]}...")
+
     if not api_key:
         provider_names = {"codebuddy": "CodeBuddy", "deepseek": "DeepSeek"}
         pname = provider_names.get(provider, provider)
-        return {
-            "reply": f"⚠️ {pname} API Key 未配置！请在 AI 助手设置中配置 API Key。",
-            "actions": [],
-        }
+        err_msg = f"⚠️ {pname} API Key 未配置！请在 AI 助手设置中配置 API Key。"
+        log_api_call(provider, model, total_prompt_len, False, time.perf_counter() - t_start, "NO_API_KEY")
+        return err_msg
 
     # 清理 api_base 前后空白，确保不以 / 结尾，并补全 /chat/completions
     api_base = api_base.strip().rstrip("/")
@@ -257,16 +275,19 @@ def _call_openai_compatible(system_prompt: str, user_prompt: str, provider: str)
     else:
         url = api_base
 
-    payload = json.dumps({
+    payload_obj = {
         "model": model,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
         "temperature": 0.7,
-        "max_tokens": 4000,
         "response_format": {"type": "json_object"},
-    }).encode("utf-8")
+    }
+    if max_tokens is not None:
+        payload_obj["max_tokens"] = max_tokens
+    payload = json.dumps(payload_obj).encode("utf-8")
+    debug(f"  Request URL: {url}, payload size: {len(payload)} bytes")
 
     req = urllib.request.Request(
         url,
@@ -278,49 +299,75 @@ def _call_openai_compatible(system_prompt: str, user_prompt: str, provider: str)
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        t_conn = time.perf_counter()
+        with urllib.request.urlopen(req, timeout=120) as resp:
             raw = resp.read().decode("utf-8")
+            elapsed = time.perf_counter() - t_start
+            conn_time = time.perf_counter() - t_conn
+            
             if not raw or not raw.strip():
-                return {
-                    "reply": f"❌ API 返回空响应。\n\nAPI 地址: {url}\n模型: {model}\n\n请检查：\n   1. API 地址是否正确\n   2. 模型名称是否支持（如 gpt-4o / gpt-3.5-turbo）\n   3. Key 是否有该模型的访问权限",
-                    "actions": [],
-                }
+                log_api_call(provider, model, total_prompt_len, False, elapsed, "EMPTY_RESPONSE")
+                return f"❌ API 返回空响应。\n\nAPI 地址: {url}\n模型: {model}"
+            
             result = json.loads(raw)
             content = result["choices"][0]["message"]["content"]
-            return _parse_llm_json(content)
+            
+            # 记录 token 使用量（如果有的话）
+            usage = result.get("usage", {})
+            if usage:
+                info(f"  Token usage: prompt={usage.get('prompt_tokens', '?')}, completion={usage.get('completion_tokens', '?')}, total={usage.get('total_tokens', '?')}")
+            
+            log_api_call(provider, model, total_prompt_len, True, elapsed, f"conn={conn_time:.1f}s resp_len={len(content)}")
+            log_llm_response(len(content), content, is_error=False)
+            
+            return content
+            
     except json.JSONDecodeError as e:
-        return {
-            "reply": f"❌ API 返回内容不是有效 JSON：{e}\n\n可能原因：\n   1. API 地址指向了错误的页面（返回 HTML）\n   2. 中转服务不支持 /chat/completions 路径\n   3. Key 无效或过期，服务端返回了错误页面\n\n请确认 API 地址和 Key 是否正确。",
-            "actions": [],
-        }
+        elapsed = time.perf_counter() - t_start
+        log_error(f"❌ LLM RAW: JSON decode failed: {e}")
+        log_api_call(provider, model, total_prompt_len, False, elapsed, "JSON_DECODE_ERROR")
+        return f"❌ API 返回内容不是有效 JSON：{e}"
+        
     except urllib.error.HTTPError as e:
+        elapsed = time.perf_counter() - t_start
         error_body = ""
         try:
             error_body = e.read().decode("utf-8")[:500]
         except Exception:
             pass
-        return {
-            "reply": f"❌ API 调用失败 (HTTP {e.code})：{error_body}\n\n请检查 API 地址、Key 和模型名称是否正确。",
-            "actions": [],
-        }
+        err_msg = f"❌ API 调用失败 (HTTP {e.code})：{error_body}"
+        log_error(f"❌ LLM RAW: HTTP {e.code} | {error_body[:300]}")
+        log_api_call(provider, model, total_prompt_len, False, elapsed, f"HTTP_{e.code}")
+        
+        # 特殊错误码处理
+        if e.code == 402:
+            warning("💸 DEEPSEEK 余额不足！(HTTP 402 Payment Required) 请充值后重试。")
+        elif e.code == 429:
+            warning("⏳ API 频率限制 (HTTP 429)！请稍后重试。")
+        elif e.code == 401:
+            warning("🔑 API Key 无效 (HTTP 401)！请检查 Key 是否正确。")
+        elif e.code == 503:
+            warning("🔧 服务暂时不可用 (HTTP 503)！请稍后重试。")
+            
+        return err_msg
+        
     except urllib.error.URLError as e:
+        elapsed = time.perf_counter() - t_start
         reason = str(e.reason)
+        hint = ""
         if "10054" in reason or "10060" in reason or "Connection refused" in reason or "reset" in reason.lower():
-            hint = f"\n\n💡 提示：当前 API 地址 ({api_base}) 无法连接。可能原因：\n"
-            hint += "   1. 国内网络无法直连 OpenAI，请使用代理地址或中转服务\n"
-            hint += "   2. 检查 API 地址是否正确\n"
-            hint += "   3. 切换到 DeepSeek 模式试试（api.deepseek.com 国内可访问）"
-        else:
-            hint = f"\n\n请检查网络连接和 API 配置。API 地址: {api_base}"
-        return {
-            "reply": f"❌ AI 连接失败：{reason}{hint}",
-            "actions": [],
-        }
+            hint = f"\n\n💡 提示：当前 API 地址 ({api_base}) 无法连接。"
+        err_msg = f"❌ AI 连接失败：{reason}{hint}"
+        log_error(f"❌ LLM RAW: URL Error: {reason}")
+        log_api_call(provider, model, total_prompt_len, False, elapsed, f"URL_ERROR:{reason[:50]}")
+        return err_msg
+        
     except Exception as e:
-        return {
-            "reply": f"❌ AI 调用失败：{str(e)}\n\n请检查网络连接和 API 配置。",
-            "actions": [],
-        }
+        elapsed = time.perf_counter() - t_start
+        err_msg = f"❌ AI 调用失败：{str(e)}"
+        log_error(f"❌ LLM RAW: Unexpected error: {type(e).__name__}: {e}")
+        log_api_call(provider, model, total_prompt_len, False, elapsed, f"UNEXPECTED:{type(e).__name__}")
+        return err_msg
 
 
 def _parse_llm_json(content: str) -> Dict[str, Any]:
@@ -332,11 +379,13 @@ def _parse_llm_json(content: str) -> Dict[str, Any]:
             lines = content.split("\n")
             content = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:])
         data = json.loads(content)
+        debug(f"  LLM JSON parsed: reply_len={len(data.get('reply',''))}, actions_count={len(data.get('actions',[]))}")
         return {
             "reply": data.get("reply", ""),
             "actions": data.get("actions", []),
         }
     except json.JSONDecodeError:
+        warning(f"  LLM JSON parse failed, returning raw text. content_preview: {content[:200]}")
         return {"reply": content, "actions": []}
 
 

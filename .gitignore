@@ -1,3 +1,6 @@
+# Sensitive config (contains API keys)
+llm_config.json
+
 # Python
 __pycache__/
 *.py[cod]
@@ -23,3 +26,18 @@ node_modules/
 
 # Logs
 *.log
+
+# Debug / test / temp scripts
+*_test.py
+*_test*.py
+*_debug*.py
+debug_*.py
+local_debug.py
+mini_test*.py
+quick_test*.py
+final_test*.py
+deep_test.py
+verify_fix.py
+debug_output.txt
+output.txt
+
