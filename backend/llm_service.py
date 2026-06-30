@@ -278,7 +278,7 @@ def _call_openai_compatible(system_prompt: str, user_prompt: str, provider: str)
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
+        with urllib.request.urlopen(req, timeout=30) as resp:
             raw = resp.read().decode("utf-8")
             if not raw or not raw.strip():
                 return {

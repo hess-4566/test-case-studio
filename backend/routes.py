@@ -5,10 +5,12 @@ import io
 import os
 import re
 import uuid
+import enum
 import threading
 import asyncio
 from typing import List, Optional
 from datetime import datetime
+
 
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Form
 from fastapi.responses import StreamingResponse
@@ -703,6 +705,10 @@ async def ai_generate_from_doc_stream(
     cancel_event = get_cancel_event(task_id)
 
     async def event_stream():
+        # 绑定到当前事件循环，确保线程内的进度回调能正确入队
+        loop = asyncio.get_running_loop()
+        progress_queue = asyncio.Queue()
+
         try:
             # Step 1: 解析文档
             yield _sse("status", {"stage": "parsing", "message": "正在读取并解析文档...", "task_id": task_id})
@@ -743,24 +749,16 @@ async def ai_generate_from_doc_stream(
             if not types_list:
                 types_list = ["functional"]
 
-            def progress_cb(stage, current, total, msg):
-                pass  # 同步回调在 asyncio 中不适用，改用下面的方式
-
-            # 在同步线程中运行，但通过队列传递进度
-            progress_queue = asyncio.Queue()
+            def _put_progress(payload):
+                try:
+                    loop.call_soon_threadsafe(progress_queue.put_nowait, payload)
+                except Exception:
+                    pass
 
             def run_generation():
                 try:
                     def cb(stage, current, total, msg):
-                        try:
-                            loop = asyncio.get_event_loop()
-                            if loop.is_running():
-                                loop.call_soon_threadsafe(
-                                    progress_queue.put_nowait,
-                                    {"stage": stage, "current": current, "total": total, "message": msg}
-                                )
-                        except Exception:
-                            pass
+                        _put_progress({"stage": stage, "current": current, "total": total, "message": msg})
 
                     points_tree, generated_cases = build_local_generation(
                         project_name=project_name,
@@ -770,11 +768,11 @@ async def ai_generate_from_doc_stream(
                         progress_callback=cb,
                         cancel_event=cancel_event,
                     )
-                    progress_queue.put_nowait({"done": True, "points_tree": points_tree, "generated_cases": generated_cases})
+                    _put_progress({"done": True, "points_tree": points_tree, "generated_cases": generated_cases})
                 except InterruptedError:
-                    progress_queue.put_nowait({"cancelled": True})
+                    _put_progress({"cancelled": True})
                 except Exception as e:
-                    progress_queue.put_nowait({"error": str(e)})
+                    _put_progress({"error": str(e)})
 
             gen_thread = threading.Thread(target=run_generation, daemon=True)
             gen_thread.start()
@@ -815,6 +813,7 @@ async def ai_generate_from_doc_stream(
                 })
 
             gen_thread.join(timeout=10)
+
 
             if cancel_event.is_set():
                 yield _sse("cancelled", {"message": "任务已取消"})
@@ -948,7 +947,14 @@ def ai_cancel(task_id: str):
 
 
 def _sse(event: str, data: dict) -> str:
-    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+    def _default(obj):
+        if isinstance(obj, datetime):
+            return obj.isoformat()
+        if isinstance(obj, enum.Enum):
+            return obj.value
+        raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=_default)}\n\n"
+
 
 
 def _serialize_points(nodes):

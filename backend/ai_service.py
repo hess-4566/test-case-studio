@@ -11,7 +11,7 @@ AI 用例生成服务 —— 基于 LLM 的专业测试点拆分 + 用例生成�
 
 import json
 import os
-from typing import List, Dict, Any, Tuple, Optional
+from typing import List, Dict, Any, Tuple, Optional, Union
 from llm_service import _call_openai_compatible, get_current_provider, get_config
 
 
@@ -116,6 +116,75 @@ CASE_GENERATE_SYSTEM_PROMPT = """你是一位资深测试工程师，擅长编�
 }"""
 
 
+# ============================================================
+# 一次调用同时拆分+生成用例 —— 大幅减少耗时
+# ============================================================
+ONE_SHOT_SYSTEM_PROMPT = """你是一位资深测试架构师，拥有10年以上的软件测试经验。你的任务是根据需求文档（PRD）同时完成测试点拆分和用例生成。
+
+## 工作流程：
+1. 先按功能模块 → 测试场景 → 具体测试点 拆分出树形测试点结构
+2. 再为每个叶子测试点编写 1-2 条可直接执行的测试用例
+
+## 拆分方法论：
+- 第一层：从 PRD 中提取真实的功能模块/页面，命名要具体（如"公告列表页"而非"列表功能"）
+- 第二层：按正常流程/边界条件/异常场景/权限控制/状态流转/数据校验 拆分测试场景
+- 第三层：具体可执行的测试点，如"输入30个字符的公告名称提交，验证保存成功"
+- 叶子测试点总数控制在 20-40 个（聚焦核心业务，避免过度拆分）
+
+## 用例编写规范：
+- 前置条件：明确执行前必须满足的条件
+- 测试步骤：每一步都要具体可操作，包含具体输入值
+- 预期结果：每一步都要有明确可验证的预期结果
+- 测试数据：给出具体数据（如 "13000000001" 而非 "手机号"）
+
+## 输出格式（严格 JSON）：
+{
+  "points_tree": [
+    {
+      "name": "功能模块名称",
+      "description": "模块说明",
+      "priority": "P0|P1|P2|P3",
+      "children": [
+        {
+          "name": "测试场景名称",
+          "description": "场景说明",
+          "priority": "P0|P1|P2|P3",
+          "children": [
+            {
+              "name": "具体测试点",
+              "description": "详细说明",
+              "priority": "P0|P1|P2|P3",
+              "children": []
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "point_name": "对应的叶子测试点名称（必须完全一致）",
+      "title": "用例标题（不超过30字）",
+      "description": "测试目的和覆盖点说明",
+      "preconditions": "前置条件",
+      "test_steps": [{"step": 1, "action": "具体操作步骤", "expected": "预期结果"}],
+      "test_data": "需要的测试数据",
+      "test_type": "functional|integration|e2e|performance|security|usability",
+      "priority": "P0|P1|P2|P3",
+      "severity": "critical|high|medium|low",
+      "expected_result": "最终预期结果",
+      "tags": "逗号分隔的标签"
+    }
+  ]
+}
+
+## 关键原则：
+1. 测试点要贴合 PRD 的具体业务，不要生搬硬套通用模板
+2. 叶子测试点控制在 20-40 个，每个叶子点生成 1-2 条用例
+3. cases 数组中的 point_name 必须与叶子测试点名称完全一致
+4. 优先级合理：P0=核心流程必测，P1=重要功能，P2=一般场景，P3=边缘场景"""
+
+
 import threading
 import uuid
 
@@ -149,14 +218,31 @@ def build_local_generation(
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     生成测试点树 + 用例。
-    优先使用 LLM 智能拆分，如果 LLM 不可用则回退到规则引擎。
+    优化：一次 LLM 调用同时完成拆分+用例生成，大幅减少耗时。
+    如果 LLM 不可用则回退到规则引擎。
     支持 progress_callback(stage, current, total, message) 进度回调。
     支持 cancel_event 取消。
     """
     if cancel_event is None:
         cancel_event = threading.Event()
 
-    # Step 1: 尝试 LLM 智能拆分测试点
+    if progress_callback:
+        progress_callback("parsing", 0, 1, "正在调用 AI 分析文档并生成测试用例...")
+    
+    # 尝试一次 LLM 调用完成拆分+用例生成
+    points_tree, all_cases = _llm_split_and_generate(project_name, project_description, prd_context, test_types)
+    
+    if cancel_event.is_set():
+        raise InterruptedError("任务已取消")
+    
+    if points_tree is not None and all_cases is not None:
+        if progress_callback:
+            leaf = _collect_leaf_points(points_tree)
+            progress_callback("generating", len(all_cases), len(all_cases),
+                f"AI 已生成 {len(leaf)} 个测试点、{len(all_cases)} 条用例")
+        return points_tree, all_cases
+    
+    # 回退：两步法
     if progress_callback:
         progress_callback("parsing", 0, 1, "正在解析文档并拆分测试点...")
     
@@ -165,15 +251,14 @@ def build_local_generation(
     if cancel_event.is_set():
         raise InterruptedError("任务已取消")
     
-    # Step 2: 收集所有叶子测试点
     leaf_points = _collect_leaf_points(points_tree)
     total_points = len(leaf_points)
     
     if total_points == 0:
         return points_tree, []
     
-    # Step 3: 用 LLM 批量生成用例（每批 5-8 个测试点）
-    batch_size = 6
+    # 增大 batch_size 减少调用轮次
+    batch_size = 15
     all_cases = []
     completed = 0
     
@@ -182,13 +267,11 @@ def build_local_generation(
             raise InterruptedError("任务已取消")
         
         batch = leaf_points[batch_start:batch_start + batch_size]
-        batch_end = min(batch_start + batch_size, total_points)
         
         if progress_callback:
             progress_callback("generating", completed, total_points,
                 f"正在生成用例 ({completed}/{total_points})...")
         
-        # 批量调用 LLM
         cases_for_batch = _llm_generate_cases_batch(
             project_name, project_description, batch, test_types, cancel_event
         )
@@ -309,6 +392,94 @@ def _llm_generate_cases_batch(
     return output
 
 
+
+
+def _llm_split_and_generate(
+    project_name: str,
+    project_description: str,
+    prd_context: str,
+    test_types: List[str],
+) -> Tuple[Optional[List[Dict]], Optional[List[Dict]]]:
+    """
+    一次 LLM 调用同时完成测试点拆分 + 用例生成。
+    成功返回 (points_tree, cases)，失败返回 (None, None)。
+    """
+    types_str = "、".join(test_types)
+    user_prompt = f"""请根据以下需求文档，同时完成测试点拆分和用例生成。
+
+## 项目信息
+- 项目名称：{project_name}
+- 项目描述：{project_description}
+
+## 需要生成的测试类型
+{types_str}
+
+## 需求文档内容
+{prd_context[:12000]}
+
+请严格按照 JSON 格式输出，包含 points_tree 和 cases 两个字段。"""
+
+    try:
+        result = _call_openai_with_prompt(
+            system_prompt=ONE_SHOT_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            response_key=None,  # 取整个 JSON 对象
+        )
+        if not isinstance(result, dict):
+            return None, None
+        
+        points_tree_raw = result.get("points_tree", [])
+        cases_raw = result.get("cases", [])
+        
+        if not points_tree_raw and not cases_raw:
+            # 可能 response_key 返回了列表，尝试整个对象
+            return None, None
+        
+        # 验证并清理测试点树
+        points_tree = _validate_and_clean_tree(points_tree_raw)
+        if not points_tree:
+            return None, None
+        
+        # 收集叶子点名称
+        leaf_points = _collect_leaf_points(points_tree)
+        leaf_names = {p["name"] for p in leaf_points}
+        
+        # 清理用例，关联测试点
+        all_cases = []
+        for c in cases_raw:
+            point_name = c.get("point_name", "")
+            # 如果 point_name 不在叶子点中，尝试模糊匹配
+            if point_name not in leaf_names:
+                for ln in leaf_names:
+                    if point_name in ln or ln in point_name:
+                        point_name = ln
+                        break
+            if not point_name and leaf_names:
+                point_name = list(leaf_names)[0]
+            
+            case = {
+                "title": c.get("title", f"测试用例"),
+                "description": c.get("description", ""),
+                "preconditions": c.get("preconditions", ""),
+                "test_steps": json.dumps(c.get("test_steps", []), ensure_ascii=False),
+                "test_data": c.get("test_data", ""),
+                "test_type": c.get("test_type", test_types[0] if test_types else "functional"),
+                "priority": c.get("priority", "P2"),
+                "severity": c.get("severity", "medium"),
+                "tags": c.get("tags", f"{project_name},{point_name}"),
+                "expected_result": c.get("expected_result", ""),
+                "_point_name": point_name,
+                "_point_path": point_name,
+            }
+            all_cases.append(case)
+        
+        return points_tree, all_cases
+        
+    except Exception as e:
+        print(f"[AI Service] 一次调用拆分+生成失败: {e}")
+        return None, None
+
+
 def _llm_split_test_points(
     project_name: str,
     project_description: str,
@@ -405,16 +576,17 @@ def _llm_generate_cases(
 def _call_openai_with_prompt(
     system_prompt: str,
     user_prompt: str,
-    response_key: str,
+    response_key: Optional[str],
     max_retries: int = 2,
-) -> Optional[List[Dict]]:
+) -> Optional[Any]:
     """
-    调用 LLM 并解析 JSON 响应中的指定 key。
+    调用 LLM 并解析 JSON 响应。
+    - response_key 指定时返回 data[response_key]
+    - response_key 为 None 时返回整个解析后的 JSON 对象/数组
     带重试机制，解析失败时自动重试。
     """
     import time
     
-    # 确定使用的 provider
     provider = get_current_provider()
     
     for attempt in range(max_retries + 1):
@@ -422,16 +594,23 @@ def _call_openai_with_prompt(
             result = _call_openai_compatible(system_prompt, user_prompt, provider)
             reply = result.get("reply", "")
             
-            # 尝试从 reply 中提取 JSON
             data = _extract_json(reply)
-            if data and response_key in data:
+            if data is None:
+                if attempt < max_retries:
+                    user_prompt += "\n\n⚠️ 上次回复格式不正确，请务必输出合法的 JSON，不要用 markdown 代码块包裹。"
+                    time.sleep(1)
+                continue
+            
+            if response_key is None:
+                # 返回整个对象
+                return data
+            
+            if isinstance(data, dict) and response_key in data:
                 return data[response_key]
             
-            # 如果 reply 本身就是 JSON 数组
             if isinstance(data, list):
                 return data
             
-            # 解析失败，如果不是最后一次重试，则修改 prompt 再试
             if attempt < max_retries:
                 user_prompt += "\n\n⚠️ 上次回复格式不正确，请务必输出合法的 JSON，不要用 markdown 代码块包裹。"
                 time.sleep(1)
@@ -528,9 +707,10 @@ def _rule_based_split(project_name: str, desc: str, prd_context: str) -> List[Di
     """
     规则引擎回退 —— 比原来更智能一些。
     尝试从 PRD 中提取功能模块，然后按测试方法论拆分。
+    限制最多 5 个模块以避免过度拆分。
     """
-    # 尝试提取功能模块
-    modules = _extract_modules_from_prd(prd_context)
+    # 尝试提取功能模块（限制数量）
+    modules = _extract_modules_from_prd(prd_context)[:5]
     
     if not modules:
         # 完全无法识别，使用项目名作为唯一模块
@@ -580,12 +760,10 @@ def _extract_modules_from_prd(prd_context: str) -> List[str]:
 
 
 def _build_module_points(module_name: str, prd_context: str) -> List[Dict[str, Any]]:
-    """为一个模块构建测试场景 + 测试点"""
-    # 从 PRD 中分析该模块相关的业务规则
+    """为一个模块构建测试场景 + 测试点（LLM 不可用时的精简规则引擎）"""
     has_crud = any(kw in prd_context for kw in ["新增", "创建", "添加", "编辑", "修改", "删除", "作废", "终止"])
     has_status = any(kw in prd_context for kw in ["状态", "流转", "发布", "取消", "完成", "进行中"])
     has_auth = any(kw in prd_context for kw in ["权限", "角色", "部门", "数据权限", "仅"])
-    has_search = any(kw in prd_context for kw in ["查询", "搜索", "筛选", "多选"])
     
     scenarios = [
         {
@@ -594,17 +772,15 @@ def _build_module_points(module_name: str, prd_context: str) -> List[Dict[str, A
             "priority": "P0",
             "children": [
                 {"name": f"{module_name} - 正常操作完整流程", "description": f"从入口开始执行{module_name}的完整正常流程", "priority": "P0", "children": []},
-                {"name": f"{module_name} - 必填项完整填写提交", "description": "所有必填项正确填写后提交", "priority": "P0", "children": []},
             ],
         },
         {
-            "name": f"{module_name} - 输入校验与边界值",
+            "name": f"{module_name} - 输入校验",
             "description": f"验证「{module_name}」的输入校验规则",
             "priority": "P1",
             "children": [
                 {"name": f"{module_name} - 必填项为空提交", "description": "验证不填必填项时的提示", "priority": "P1", "children": []},
-                {"name": f"{module_name} - 输入超长内容", "description": "输入超出最大长度限制的内容", "priority": "P2", "children": []},
-                {"name": f"{module_name} - 输入特殊字符", "description": "输入特殊字符/emoji/脚本标签", "priority": "P2", "children": []},
+                {"name": f"{module_name} - 输入边界值", "description": "输入超出最大长度限制/特殊字符", "priority": "P2", "children": []},
             ],
         },
     ]
@@ -616,7 +792,6 @@ def _build_module_points(module_name: str, prd_context: str) -> List[Dict[str, A
             "priority": "P1",
             "children": [
                 {"name": f"{module_name} - 合法状态流转", "description": "验证所有合法的状态变更路径", "priority": "P1", "children": []},
-                {"name": f"{module_name} - 非法状态流转拦截", "description": "验证不允许的状态变更被正确拦截", "priority": "P2", "children": []},
             ],
         })
     
@@ -626,20 +801,9 @@ def _build_module_points(module_name: str, prd_context: str) -> List[Dict[str, A
             "description": f"验证「{module_name}」的权限隔离",
             "priority": "P1",
             "children": [
-                {"name": f"{module_name} - 无权限用户访问", "description": "验证无权限用户无法访问或操作", "priority": "P1", "children": []},
                 {"name": f"{module_name} - 数据权限隔离", "description": "验证不同数据权限范围看到的数据正确", "priority": "P1", "children": []},
             ],
         })
-    
-    scenarios.append({
-        "name": f"{module_name} - 异常与容错",
-        "description": f"验证「{module_name}」的异常处理",
-        "priority": "P2",
-        "children": [
-            {"name": f"{module_name} - 网络异常处理", "description": "操作过程中断网的处理", "priority": "P3", "children": []},
-            {"name": f"{module_name} - 重复提交", "description": "快速重复点击提交按钮", "priority": "P2", "children": []},
-        ],
-    })
     
     return scenarios
 
